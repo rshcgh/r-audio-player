@@ -1,0 +1,24 @@
+* text=auto
+
+*.cpp linguist-language=C++ linguist-detectable=true
+*.cxx linguist-language=C++ linguist-detectable=true
+*.cc linguist-language=C++ linguist-detectable=true
+*.h linguist-language=C++ linguist-detectable=true
+*.hpp linguist-language=C++ linguist-detectable=true
+*.hh linguist-language=C++ linguist-detectable=true
+*.qrc linguist-language=XML linguist-detectable=true
+*.rc linguist-language=C linguist-detectable=true
+*.cmake linguist-language=CMake linguist-detectable=true
+CMakeLists.txt linguist-language=CMake linguist-detectable=true
+*.json linguist-language=JSON linguist-detectable=true
+*.desktop linguist-language=Desktop linguist-detectable=true
+*.ps1 linguist-language=PowerShell linguist-detectable=true
+*.sh linguist-language=Shell linguist-detectable=true
+
+*.ico binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.gif binary
+*.zip binary

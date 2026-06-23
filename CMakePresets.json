@@ -1,0 +1,52 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {
+      "name": "windows-vs-vcpkg",
+      "displayName": "Windows Visual Studio vcpkg",
+      "generator": "Visual Studio 17 2022",
+      "binaryDir": "${sourceDir}/build/windows-vs-vcpkg",
+      "cacheVariables": {
+        "CMAKE_TOOLCHAIN_FILE": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
+        "VCPKG_TARGET_TRIPLET": "x64-windows",
+        "VCPKG_INSTALLED_DIR": "${sourceDir}/vcpkg_installed",
+        "CMAKE_PREFIX_PATH": "$env{QT_ROOT}",
+        "VCPKG_MANIFEST_INSTALL": "OFF"
+      }
+    },
+    {
+      "name": "linux-ninja-vcpkg",
+      "displayName": "Linux Ninja vcpkg",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/linux-ninja-vcpkg",
+      "cacheVariables": {
+        "CMAKE_TOOLCHAIN_FILE": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
+        "VCPKG_TARGET_TRIPLET": "x64-linux",
+        "VCPKG_INSTALLED_DIR": "${sourceDir}/vcpkg_installed",
+        "CMAKE_PREFIX_PATH": "$env{QT_ROOT}",
+        "VCPKG_MANIFEST_INSTALL": "OFF"
+      }
+    },
+    {
+      "name": "system",
+      "displayName": "System packages",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/system"
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "windows-vs-vcpkg",
+      "configurePreset": "windows-vs-vcpkg",
+      "configuration": "Release"
+    },
+    {
+      "name": "linux-ninja-vcpkg",
+      "configurePreset": "linux-ninja-vcpkg"
+    },
+    {
+      "name": "system",
+      "configurePreset": "system"
+    }
+  ]
+}

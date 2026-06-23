@@ -1,0 +1,10 @@
+{
+  "name": "r-audio-player",
+  "version-string": "2.0.0",
+  "dependencies": [
+    "taglib",
+    "zlib",
+    "miniaudio",
+    "ffmpeg"
+  ]
+}

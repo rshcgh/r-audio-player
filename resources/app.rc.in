@@ -1,0 +1,32 @@
+#include <windows.h>
+
+IDI_ICON1 ICON "@CMAKE_CURRENT_SOURCE_DIR@/resources/icons/app.ico"
+IDI_SMALL ICON "@CMAKE_CURRENT_SOURCE_DIR@/resources/icons/small.ico"
+
+1 VERSIONINFO
+FILEVERSION 2,0,0,0
+PRODUCTVERSION 2,0,0,0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "rshc"
+            VALUE "FileDescription", "r audio player"
+            VALUE "FileVersion", "2.0.0"
+            VALUE "InternalName", "r_audio_player"
+            VALUE "OriginalFilename", "r audio player.exe"
+            VALUE "ProductName", "r audio player"
+            VALUE "ProductVersion", "2.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=r audio player
+Exec=r_audio_player
+Icon=r_audio_player
+Terminal=false
+Categories=Audio;AudioVideo;Player;
+StartupWMClass=r_audio_player
