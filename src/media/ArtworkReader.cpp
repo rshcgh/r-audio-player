@@ -5,6 +5,8 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QImageReader>
+#include <QRegularExpression>
+#include <QSet>
 
 #include <taglib/apefile.h>
 #include <taglib/attachedpictureframe.h>
@@ -30,8 +32,18 @@ namespace
 
     QPixmap pixmapFromBytes(const QByteArray& bytes, int size)
     {
-        QPixmap pixmap;
-        pixmap.loadFromData(bytes);
+        QBuffer buffer;
+        buffer.setData(bytes);
+        buffer.open(QIODevice::ReadOnly);
+        QImageReader reader(&buffer);
+        reader.setAutoTransform(true);
+        const QImage image = reader.read();
+        QPixmap pixmap = QPixmap::fromImage(image);
+
+        if (pixmap.isNull())
+        {
+            pixmap.loadFromData(bytes);
+        }
 
         if (pixmap.isNull() || size <= 0)
         {
@@ -162,32 +174,90 @@ namespace
     {
         const QFileInfo info(path);
         const QDir dir = info.dir();
-        const QStringList names = {
-            QStringLiteral("cover.jpg"),
-            QStringLiteral("cover.png"),
-            QStringLiteral("folder.jpg"),
-            QStringLiteral("folder.png"),
-            QStringLiteral("front.jpg"),
-            QStringLiteral("front.png")
+        const QStringList preferredBases = {
+            QStringLiteral("cover"),
+            QStringLiteral("folder"),
+            QStringLiteral("front"),
+            QStringLiteral("album"),
+            QStringLiteral("albumart"),
+            QStringLiteral("artwork")
         };
+        const QSet<QString> extensions = {
+            QStringLiteral("png"),
+            QStringLiteral("webp"),
+            QStringLiteral("jpg"),
+            QStringLiteral("jpeg"),
+            QStringLiteral("bmp"),
+            QStringLiteral("gif")
+        };
+        QPixmap best;
+        int bestScore = -1;
+        int bestPriority = preferredBases.size();
+        const QFileInfoList files = dir.entryInfoList(QDir::Files | QDir::NoDotAndDotDot, QDir::Name);
 
-        for (const QString& name : names)
+        for (const QFileInfo& file : files)
         {
-            const QString candidate = dir.filePath(name);
+            const QString suffix = file.suffix().toLower();
 
-            if (QFileInfo::exists(candidate))
+            if (!extensions.contains(suffix))
             {
-                QPixmap pixmap(candidate);
+                continue;
+            }
 
-                if (!pixmap.isNull())
+            const QString base = file.completeBaseName().toLower().remove(QRegularExpression(QStringLiteral("[\\s_\\-]+")));
+            int priority = preferredBases.indexOf(base);
+
+            if (priority < 0 && base.startsWith(QStringLiteral("cover")))
+            {
+                priority = 0;
+            }
+
+            if (priority < 0)
+            {
+                continue;
+            }
+
+            QImageReader reader(file.absoluteFilePath());
+            reader.setAutoTransform(true);
+            QImage image = reader.read();
+
+            if (image.isNull())
+            {
+                QPixmap direct(file.absoluteFilePath());
+
+                if (!direct.isNull())
                 {
-                    return size <= 0 ? pixmap : pixmap.scaled(size, size, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+                    image = direct.toImage();
                 }
+            }
+
+            if (image.isNull())
+            {
+                continue;
+            }
+
+            const int score = image.width() * image.height();
+
+            if (best.isNull() || priority < bestPriority || (priority == bestPriority && score > bestScore))
+            {
+                best = QPixmap::fromImage(image);
+                bestScore = score;
+                bestPriority = priority;
             }
         }
 
-        return {};
+        if (best.isNull() || size <= 0)
+        {
+            return best;
+        }
+
+        return best.scaled(size, size, Qt::KeepAspectRatio, Qt::SmoothTransformation);
     }
+}
+
+QPixmap ArtworkReader::readFolder(const QString& path, int size)
+{
+    return folderImage(path, size);
 }
 
 QPixmap ArtworkReader::read(const QString& path, int size, bool allowFolderFallback)

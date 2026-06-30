@@ -28,6 +28,7 @@ Q_SIGNALS:
     void rescanRequested();
     void skinPreviewRequested(const QString& skinName);
     void backgroundPreviewRequested(const QString& path, bool fill);
+    void lowEndRestartRequested(bool saveMode);
 
 private:
     AppSettings base;
@@ -37,12 +38,14 @@ private:
     QComboBox* skin = nullptr;
     QLineEdit* background = nullptr;
     QLineEdit* downloadLocation = nullptr;
+    QCheckBox* checkForUpdates = nullptr;
     QSpinBox* coverSize = nullptr;
     QSpinBox* albumCoverSize = nullptr;
     QCheckBox* fillBackground = nullptr;
     QCheckBox* showCoverWindow = nullptr;
     QCheckBox* showVisualizer = nullptr;
     QCheckBox* showAlbumCovers = nullptr;
+    QCheckBox* showTrackHeader = nullptr;
     QCheckBox* autoplay = nullptr;
     QCheckBox* useGaplessQueue = nullptr;
     QCheckBox* restoreQueue = nullptr;
@@ -51,10 +54,12 @@ private:
     QSpinBox* outputChannels = nullptr;
     QCheckBox* scanOnStart = nullptr;
     QCheckBox* showTrackNumbers = nullptr;
+    QCheckBox* showTrackArtists = nullptr;
     QCheckBox* watchMountedVolumes = nullptr;
     QCheckBox* showPlaybackErrors = nullptr;
     QCheckBox* includeIncompleteMetadata = nullptr;
     QCheckBox* absoluteCoverCache = nullptr;
+    QCheckBox* lowEndSaveMode = nullptr;
     QSpinBox* visualizerRefresh = nullptr;
     QDoubleSpinBox* visualizerSlope = nullptr;
     QComboBox* visualizerWeighting = nullptr;
@@ -82,6 +87,7 @@ private:
     QWidget* skinCreatorPage();
     QWidget* downloadsPage();
     QWidget* advancedPage();
+    QWidget* releaseNotesPage();
     void addFolder();
     void removeFolder();
     void chooseBackground();

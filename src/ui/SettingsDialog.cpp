@@ -17,6 +17,7 @@
 #include <QFrame>
 #include <QFont>
 #include <QHBoxLayout>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QPainter>
@@ -36,11 +37,14 @@
 #include <QSizePolicy>
 #include <QSignalBlocker>
 #include <QStandardPaths>
+#include <QTextBrowser>
+#include <QTextEdit>
 #include <QUrlQuery>
 #include <QVBoxLayout>
 
 #include <algorithm>
 
+#include "app/ReleaseNotes.h"
 #include "app/Skin.h"
 
 namespace
@@ -528,7 +532,8 @@ SettingsDialog::SettingsDialog(const AppSettings& settings, QWidget* parent) : Q
         QStringLiteral("last.fm"),
         QStringLiteral("skin creator ↗"),
         QStringLiteral("downloads"),
-        QStringLiteral("advanced")
+        QStringLiteral("advanced"),
+        QStringLiteral("release notes")
     });
 
     pages = new QStackedWidget(this);
@@ -541,6 +546,7 @@ SettingsDialog::SettingsDialog(const AppSettings& settings, QWidget* parent) : Q
     pages->addWidget(new QWidget(this));
     pages->addWidget(downloadsPage());
     pages->addWidget(advancedPage());
+    pages->addWidget(releaseNotesPage());
 
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
     buttons->button(QDialogButtonBox::Ok)->setText(QStringLiteral("save"));
@@ -609,14 +615,17 @@ QWidget* SettingsDialog::libraryPage()
     buttons->addStretch(1);
 
     showTrackNumbers = new QCheckBox(QStringLiteral("show track numbers"), page);
+    showTrackArtists = new QCheckBox(QStringLiteral("show track artists"), page);
     scanOnStart = new QCheckBox(QStringLiteral("scan on start"), page);
     showTrackNumbers->setChecked(base.showTrackNumbers);
+    showTrackArtists->setChecked(base.showTrackArtists);
     scanOnStart->setChecked(base.scanOnStart);
 
     fitListHeight(folders, 170);
     layout->addLayout(buttons);
     layout->addWidget(folders);
     layout->addWidget(checkboxRow(showTrackNumbers, QStringLiteral("show track numbers"), page));
+    layout->addWidget(checkboxRow(showTrackArtists, QStringLiteral("show track artists"), page));
     layout->addWidget(checkboxRow(scanOnStart, QStringLiteral("scan on start"), page));
     layout->addStretch(1);
     QObject::connect(add, &QPushButton::clicked, this, &SettingsDialog::addFolder);
@@ -653,6 +662,7 @@ QWidget* SettingsDialog::appearancePage()
     showCoverWindow = new QCheckBox(QStringLiteral("open cover in separate window on click"), page);
     showVisualizer = new QCheckBox(QStringLiteral("show visualizer"), page);
     showAlbumCovers = new QCheckBox(QStringLiteral("show album covers"), page);
+    showTrackHeader = new QCheckBox(QStringLiteral("show track header"), page);
     nowPlayingCover = new QCheckBox(QStringLiteral("cover"), page);
     nowPlayingArtist = new QCheckBox(QStringLiteral("artist"), page);
     nowPlayingAlbum = new QCheckBox(QStringLiteral("album"), page);
@@ -661,6 +671,7 @@ QWidget* SettingsDialog::appearancePage()
     showCoverWindow->setChecked(base.showCoverWindow);
     showVisualizer->setChecked(base.showVisualizer);
     showAlbumCovers->setChecked(base.showAlbumCovers);
+    showTrackHeader->setChecked(base.showTrackHeader);
     nowPlayingCover->setChecked(base.trackFormat.contains(QStringLiteral("cover")));
     nowPlayingArtist->setChecked(base.trackFormat.contains(QStringLiteral("artist")));
     nowPlayingAlbum->setChecked(base.trackFormat.contains(QStringLiteral("album")));
@@ -688,6 +699,7 @@ QWidget* SettingsDialog::appearancePage()
     layout->addRow(QStringLiteral("background"), backgroundRow);
     layout->addRow(QStringLiteral("cover size"), coverSize);
     layout->addRow(QStringLiteral("album cover size"), albumCoverSize);
+    layout->addRow(QString(), checkboxRow(showTrackHeader, QStringLiteral("show track header"), page));
     layout->addRow(QStringLiteral("now playing"), nowPlayingRow);
     layout->addRow(QString(), checkboxRow(showAlbumCovers, QStringLiteral("show album covers"), page));
     layout->addRow(QString(), checkboxRow(fillBackground, QStringLiteral("fill background image"), page));
@@ -762,9 +774,11 @@ QWidget* SettingsDialog::lastfmPage()
     lastfmSessionKey = new QLineEdit(base.lastfmSessionKey, page);
     lastfmSessionKey->setEchoMode(QLineEdit::PasswordEchoOnEdit);
     lastfmStatus = new QLabel(page);
-    lastfmStatus->setProperty("muted", true);
     lastfmStatus->setProperty("formSignifier", true);
     lastfmStatus->setText(base.lastfmSessionKey.isEmpty() ? QStringLiteral("logged out") : QStringLiteral("logged in"));
+    auto* lastfmLoginHint = new QLabel(QStringLiteral("you can log in with your password; fetching a session key, or provide it directly"), page);
+    lastfmLoginHint->setWordWrap(true);
+    lastfmLoginHint->setProperty("formSignifier", true);
     auto* login = new QPushButton(QStringLiteral("log in"), page);
     auto* logout = new QPushButton(QStringLiteral("log out"), page);
     auto* row = new QWidget(page);
@@ -779,6 +793,7 @@ QWidget* SettingsDialog::lastfmPage()
     layout->addRow(QStringLiteral("session key"), lastfmSessionKey);
     layout->addRow(QString(), row);
     layout->addRow(QStringLiteral("status"), lastfmStatus);
+    layout->addRow(QString(), lastfmLoginHint);
     QObject::connect(login, &QPushButton::clicked, this, &SettingsDialog::lastfmLogin);
     QObject::connect(logout, &QPushButton::clicked, this, &SettingsDialog::lastfmLogout);
     markFormSignifiers(layout);
@@ -880,9 +895,53 @@ QWidget* SettingsDialog::downloadsPage()
     note->setWordWrap(true);
     note->setProperty("formSignifier", true);
     layout->addRow(QString(), note);
+#if defined(Q_OS_WIN)
+    checkForUpdates = new QCheckBox(page);
+    checkForUpdates->setChecked(base.checkForUpdates);
+    layout->addRow(QString(), checkboxRow(checkForUpdates, QStringLiteral("check for newer versions"), page));
+#endif
     QObject::connect(browse, &QPushButton::clicked, this, &SettingsDialog::chooseDownloadLocation);
     QObject::connect(clear, &QPushButton::clicked, this, [this] { downloadLocation->clear(); });
     markFormSignifiers(layout);
+    return page;
+}
+
+
+QWidget* SettingsDialog::releaseNotesPage()
+{
+    auto* page = new QWidget(this);
+    page->setObjectName(QStringLiteral("settingsPage"));
+    auto* layout = new QVBoxLayout(page);
+    layout->setContentsMargins(8, 8, 8, 8);
+    layout->setSpacing(8);
+    auto* title = new QLabel(QStringLiteral("release notes"), page);
+    title->setProperty("formSignifier", true);
+    auto* notes = new QTextBrowser(page);
+    notes->setObjectName(QStringLiteral("releaseNotesList"));
+    notes->viewport()->setObjectName(QStringLiteral("releaseNotesViewport"));
+    notes->setOpenExternalLinks(true);
+    notes->setReadOnly(true);
+    notes->setLineWrapMode(QTextEdit::WidgetWidth);
+    notes->setPlainText(QStringLiteral("fetching release notes ..."));
+    layout->addWidget(title, 0);
+    layout->addWidget(notes, 1);
+    QNetworkRequest request{QUrl(QStringLiteral("https://api.github.com/repos/rshcgh/r-audio-player/releases?per_page=100"))};
+    request.setRawHeader("User-Agent", "r-audio-player-settings");
+    QNetworkReply* reply = network.get(request);
+    QObject::connect(reply, &QNetworkReply::finished, this, [reply, notes] {
+        reply->deleteLater();
+
+        if (reply->error() != QNetworkReply::NoError)
+        {
+            notes->setPlainText(QStringLiteral("could not fetch release notes: %1").arg(reply->errorString()));
+            return;
+        }
+
+        const QJsonDocument document = QJsonDocument::fromJson(reply->readAll());
+        const QVector<ReleaseNoteItem> items = parseReleaseNotes(document.array());
+        const QString text = releaseNotesPlainText(items);
+        notes->setPlainText(text.isEmpty() ? QStringLiteral("no release notes found") : text);
+    });
     return page;
 }
 
@@ -954,8 +1013,8 @@ QWidget* SettingsDialog::advancedPage()
     skinText->setWordWrap(true);
     skinText->setProperty("formSignifier", true);
     skinLocationsLayout->addWidget(skinText);
-    skinLocationsLayout->addWidget(skinLocations);
     skinLocationsLayout->addWidget(skinLocationButtons);
+    skinLocationsLayout->addWidget(skinLocations);
 
     auto* cleanup = new QPushButton(QStringLiteral("delete safe app data"), page);
     QObject::connect(cleanup, &QPushButton::clicked, this, [this] {
@@ -1005,6 +1064,12 @@ QWidget* SettingsDialog::advancedPage()
     });
 
     auto* deleteAll = new QPushButton(QStringLiteral("delete all app data"), page);
+    auto* lowEndMode = new QPushButton(QStringLiteral("restart in low-end mode"), page);
+    lowEndSaveMode = new QCheckBox(QStringLiteral("save mode"), page);
+    lowEndSaveMode->setChecked(base.lowEndSaveMode);
+    QObject::connect(lowEndMode, &QPushButton::clicked, this, [this] {
+        Q_EMIT lowEndRestartRequested(lowEndSaveMode->isChecked());
+    });
     QObject::connect(deleteAll, &QPushButton::clicked, this, [this] {
         const QString appData = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
         const QString exeCache = QCoreApplication::applicationDirPath() + QStringLiteral("/cache");
@@ -1069,7 +1134,16 @@ QWidget* SettingsDialog::advancedPage()
     appDataButtonsLayout->addStretch(1);
 
     layout->addRow(QStringLiteral("skin locations"), skinLocationsBox);
+    auto* lowEndRow = new QWidget(page);
+    auto* lowEndRowLayout = new QHBoxLayout(lowEndRow);
+    lowEndRowLayout->setContentsMargins(0, 0, 0, 0);
+    lowEndRowLayout->setSpacing(6);
+    lowEndRowLayout->addWidget(lowEndMode);
+    lowEndRowLayout->addWidget(checkboxRow(lowEndSaveMode, QStringLiteral("save mode"), lowEndRow));
+    lowEndRowLayout->addStretch(1);
+
     layout->addRow(QStringLiteral("app data"), appDataButtons);
+    layout->addRow(QStringLiteral("low-end mode"), lowEndRow);
     QObject::connect(addSkinDir, &QPushButton::clicked, this, &SettingsDialog::addSkinLocation);
     QObject::connect(removeSkinDir, &QPushButton::clicked, this, &SettingsDialog::removeSkinLocation);
     markFormSignifiers(layout);
@@ -1095,6 +1169,7 @@ AppSettings SettingsDialog::selectedSettings() const
     result.showCoverWindow = showCoverWindow->isChecked();
     result.showVisualizer = showVisualizer->isChecked();
     result.showAlbumCovers = showAlbumCovers->isChecked();
+    result.showTrackHeader = showTrackHeader->isChecked();
     result.autoplay = autoplay->isChecked();
     result.useGaplessQueue = useGaplessQueue->isChecked();
     result.outputDeviceName = outputDevice->currentText() == QStringLiteral("default") ? QString() : outputDevice->currentText().trimmed();
@@ -1103,11 +1178,14 @@ AppSettings SettingsDialog::selectedSettings() const
     result.restoreQueue = restoreQueue->isChecked();
     result.scanOnStart = scanOnStart->isChecked();
     result.showTrackNumbers = showTrackNumbers->isChecked();
+    result.showTrackArtists = showTrackArtists->isChecked();
     result.watchMountedVolumes = watchMountedVolumes->isChecked();
     result.showPlaybackErrors = showPlaybackErrors->isChecked();
     result.includeIncompleteMetadata = includeIncompleteMetadata->isChecked();
     result.absoluteCoverCache = absoluteCoverCache->isChecked();
+    result.lowEndSaveMode = lowEndSaveMode ? lowEndSaveMode->isChecked() : result.lowEndSaveMode;
     result.downloadLocation = downloadLocation ? downloadLocation->text().trimmed() : QString();
+    result.checkForUpdates = checkForUpdates ? checkForUpdates->isChecked() : result.checkForUpdates;
     result.visualizerRefreshMs = visualizerRefresh->value();
     result.visualizerSlopeDbPerOctave = visualizerSlope->value();
     result.visualizerWeighting = visualizerWeighting->currentText();

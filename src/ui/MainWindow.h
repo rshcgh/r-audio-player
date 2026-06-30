@@ -13,6 +13,7 @@
 #include <QNetworkAccessManager>
 #include <QPixmap>
 #include <QPushButton>
+#include <QProgressBar>
 #include <QSet>
 #include <QSlider>
 #include <QSplitter>
@@ -21,7 +22,6 @@
 #include <QTreeWidget>
 #include <QComboBox>
 #include <QSpinBox>
-#include <QSet>
 
 #include "app/AppSettings.h"
 #include "app/Skin.h"
@@ -31,6 +31,8 @@
 #include "ui/DspPanel.h"
 
 class QResizeEvent;
+class QDropEvent;
+class QScrollArea;
 
 class MainWindow : public QMainWindow
 {
@@ -102,8 +104,23 @@ private:
     QSet<QString> pendingAudioDownloads;
     QWidget* fetchingOverlay = nullptr;
     QLabel* fetchingOverlayLabel = nullptr;
+    QWidget* updateOverlay = nullptr;
+    QWidget* updateCard = nullptr;
+    QLabel* updateOverlayLabel = nullptr;
+    QProgressBar* updateDownloadProgress = nullptr;
+    QScrollArea* updateReleaseNotesScroll = nullptr;
+    QLabel* updateReleaseNotesLabel = nullptr;
+    QPushButton* updateYesButton = nullptr;
+    QPushButton* updateNoButton = nullptr;
+    QPushButton* updateAskAgainButton = nullptr;
+    QString pendingUpdateTag;
+    QString pendingUpdateAssetUrl;
+    QString pendingUpdateAssetName;
+    QString pendingUpdateNotes;
     QTimer fetchingOverlayTimer;
     int fetchingOverlayDots = 0;
+    QVector<int> selectedAlbumOrder;
+    QVector<int> selectedTrackOrder;
     int absoluteFetchGeneration = 0;
 
     void buildUi();
@@ -115,7 +132,7 @@ private:
     void refreshCurrentTrackPresentation();
     void syncCurrentTrackSelection(int trackId);
     void selectAlbum(int albumIndex);
-    void playTrackId(int id);
+    void playTrackId(int id, bool fillAutoplayQueue = true);
     void enqueueTrackId(int id, bool next);
     void playNextInAlbum();
     void ensureAutoplayQueue();
@@ -140,6 +157,7 @@ private:
     void refreshNowPlayingBalance();
     void refreshAbsoluteAlbumDownloadButtons();
     void refreshAbsoluteTrackDownloadButtons();
+    void refreshTrackHeader();
     void refreshPlayPauseButton();
     void refreshInfoTab(const Track& track);
     void populateVibe();
@@ -158,6 +176,8 @@ private:
     QString absoluteDownloadDir() const;
     QString cachedAudioPathForUrl(const QString& url) const;
     QString remoteTrackLocalPath(const Track& track) const;
+    qint64 displayDurationMs(const Track& track) const;
+    void saveRemoteTrackDuration(const QString& url, qint64 durationMs) const;
     bool remoteTrackDownloaded(const Track& track) const;
     bool remoteAlbumDownloaded(const Album& album) const;
     Track playableTrack(const Track& track) const;
@@ -172,6 +192,12 @@ private:
     void toggleAbsoluteAlbumDownload(int albumIndex);
     void setAbsoluteFetching(bool enabled);
     void updateFetchingOverlayGeometry();
+    void checkForUpdates();
+    void showUpdateOverlay(const QString& tag, const QString& name, const QString& url, const QString& notes);
+    void hideUpdateOverlay();
+    void setUpdateBackdropBlur(bool enabled);
+    void installPendingUpdate();
+    void updateUpdateOverlayGeometry();
     void updateNowPlayingChipForSkin(const Skin& skin);
     void createPlaylist();
     void initDriveWatcher();
@@ -182,9 +208,16 @@ private:
     void populatePlaylistTracks();
     void saveQueueAsPlaylist();
     void loadSelectedPlaylist();
+    QVector<int> orderedSelectedTrackIds() const;
+    QVector<int> orderedSelectedAlbumIndexes() const;
+    QVector<Track> selectedPlaylistSourceTracks() const;
+    QVector<Track> tracksFromPlaylistDrop(const QDropEvent* event) const;
+    void appendTracksToSelectedPlaylist(const QVector<Track>& tracks);
+    void playTracks(const QVector<Track>& tracks);
     void deleteSelectedPlaylist();
     QString selectedPlaylistPath() const;
     QString playlistDir() const;
     Track trackForPath(const QString& path) const;
     int trackNumberWidth(int albumIndex) const;
+    void migrateAbsoluteDownloads(const AppSettings& from, const AppSettings& to) const;
 };

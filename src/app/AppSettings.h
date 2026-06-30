@@ -12,6 +12,8 @@ struct AppSettings
     double volume = 1.0;
     int coverSize = 70;
     bool showTrackNumbers = true;
+    bool showTrackArtists = true;
+    bool showTrackHeader = true;
     QStringList trackFormat = { QStringLiteral("cover"), QStringLiteral("artist"), QStringLiteral("track") };
     bool showCoverWindow = true;
     bool showVisualizer = true;
@@ -26,9 +28,12 @@ struct AppSettings
     bool includeIncompleteMetadata = false;
     bool absoluteCoverCache = true;
     QString downloadLocation;
+    bool checkForUpdates = true;
     int visualizerRefreshMs = 90;
     double visualizerSlopeDbPerOctave = 4.5;
     QString visualizerWeighting = QStringLiteral("none");
+    bool lowEndSaveMode = true;
+    QString savedInterfaceMode = QStringLiteral("gui");
     QString outputDeviceName;
     int outputSampleRate = 48000;
     int outputChannels = 2;

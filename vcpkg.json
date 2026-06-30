@@ -1,6 +1,6 @@
 {
   "name": "r-audio-player",
-  "version-string": "2.0.0",
+  "version-string": "2.1",
   "dependencies": [
     "taglib",
     "zlib",

@@ -56,20 +56,7 @@ namespace
 
     const QSet<QString>& blockedSkinNames()
     {
-        static const QSet<QString> names = {
-            oldSkinName("bug", "altar"),
-            oldSkinName("ceiling", "banana"),
-            oldSkinName("feral", "spreadsheet"),
-            oldSkinName("gas station", "oracle"),
-            oldSkinName("haunted", "carpet"),
-            oldSkinName("knife", "picnic"),
-            oldSkinName("orb", "custody"),
-            oldSkinName("teeth", "soup"),
-            oldSkinName("void", "tax"),
-            oldSkinName("quiet", "terminal"),
-            oldSkinName("expired", "grape"),
-            oldSkinName("solar", "dusk")
-        };
+        static const QSet<QString> names = { };
 
         return names;
     }
@@ -310,16 +297,25 @@ QWidget#nowPlayingContainer, QWidget#trackHost, QWidget#autoplayWrap, QWidget#vi
     border: 0px;
     padding: 0px;
 }
-QWidget#fetchingOverlay {
+QWidget#fetchingOverlay, QWidget#updateOverlay {
     background: rgba(0, 0, 0, 96);
     border: 0px;
 }
-QLabel#fetchingOverlayLabel {
+QWidget#updateCard {
+    background: @panel@;
+    border: 1px solid @border@;
+    border-radius: @radius@px;
+}
+QLabel#fetchingOverlayLabel, QLabel#coverCopiedOverlay, QLabel#updateOverlayLabel, QLabel#updateReleaseNotesLabel {
     background: @control@;
     color: @text@;
     border: 1px solid @border@;
     border-radius: @radius@px;
     padding: @wideSpacing@px;
+}
+QScrollArea#updateReleaseNotesScroll {
+    background: transparent;
+    border: 0px;
 }
 QWidget#toolPage, QWidget#settingsPage, QStackedWidget#settingsPages, QWidget#checkboxRow {
     background: transparent;
@@ -358,14 +354,14 @@ QLineEdit, QTextEdit, QPlainTextEdit, QSpinBox, QDoubleSpinBox, QComboBox, QList
     selection-background-color: @selection@;
 }
 
-QComboBox#albumSort QAbstractItemView, QComboBox#skinCombo QAbstractItemView, QComboBox#outputDevice QAbstractItemView, QAbstractItemView#albumSortPopup, QAbstractItemView#skinComboPopup, QAbstractItemView#outputDevicePopup {
+QComboBox#albumSort QAbstractItemView, QComboBox#skinCombo QAbstractItemView, QComboBox#outputDevice QAbstractItemView, QComboBox#playlists QAbstractItemView, QAbstractItemView#albumSortPopup, QAbstractItemView#skinComboPopup, QAbstractItemView#outputDevicePopup, QAbstractItemView#playlistsPopup {
     background: @panel@;
     color: @text@;
     border: 1px solid @border@;
     selection-background-color: @selection@;
     padding: @spacing@px;
 }
-QWidget#albumSortPopupViewport, QWidget#skinComboPopupViewport, QWidget#outputDevicePopupViewport {
+QWidget#albumSortPopupViewport, QWidget#skinComboPopupViewport, QWidget#outputDevicePopupViewport, QWidget#playlistsPopupViewport {
     background: @panel@;
     color: @text@;
 }
@@ -398,6 +394,16 @@ QScrollArea, QAbstractScrollArea, QScrollArea#settingsPageScroll {
     background: transparent;
     border: 0px;
 }
+QTextBrowser#releaseNotesList {
+    background: @control@;
+    color: @text@;
+    border: 1px solid @border@;
+    border-radius: @radius@px;
+    padding: @spacing@px;
+}
+QWidget#releaseNotesViewport {
+    background: @control@;
+}
 QScrollArea#dspScroll {
     background: transparent;
     border: 0px;
@@ -410,6 +416,10 @@ QHeaderView::section {
     color: @muted@;
     border: 0px;
     padding: @spacing@px;
+}
+QTreeWidget#tracks QHeaderView::section {
+    background: transparent;
+    color: @text@;
 }
 QListWidget::item, QTreeWidget::item {
     padding: @spacing@px;
@@ -514,6 +524,20 @@ QCheckBox::indicator {
 }
 QCheckBox::indicator:checked {
     background: @selection@;
+}
+
+QProgressBar {
+    background: @control@;
+    color: @text@;
+    border: 1px solid @border@;
+    border-radius: @radius@px;
+    padding: 2px;
+    min-height: 18px;
+    text-align: center;
+}
+QProgressBar::chunk {
+    background: @selection@;
+    border-radius: @radius@px;
 }
 QSplitter::handle {
     background: transparent;

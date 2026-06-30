@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(r_audio_player VERSION 2.0.0 LANGUAGES CXX)
+project(r_audio_player VERSION 2.1 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -10,6 +10,7 @@ set(CMAKE_AUTORCC ON)
 set(CMAKE_INCLUDE_CURRENT_DIR ON)
 set(APP_ID r_audio_player)
 set(APP_NAME "r audio player")
+file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/version.txt" CONTENT "${PROJECT_VERSION}\n")
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 
@@ -43,8 +44,14 @@ find_path(MINIAUDIO_INCLUDE_DIR miniaudio.h REQUIRED)
 
 qt_add_executable(r_audio_player
     src/main.cpp
+    src/lowend/LowEndLexer.c
+    src/lowend/LowEndLexer.h
+    src/lowend/LowEndValue.c
+    src/lowend/LowEndValue.h
     src/app/AppSettings.cpp
     src/app/AppSettings.h
+    src/app/ReleaseNotes.cpp
+    src/app/ReleaseNotes.h
     src/app/Skin.cpp
     src/app/Skin.h
     src/audio/DspProcessor.cpp
@@ -86,6 +93,7 @@ target_compile_definitions(r_audio_player PRIVATE
     QT_NO_KEYWORDS
     APP_ID="${APP_ID}"
     APP_NAME="${APP_NAME}"
+    APP_VERSION="${PROJECT_VERSION}"
 )
 
 target_link_libraries(r_audio_player PRIVATE
@@ -110,12 +118,16 @@ add_custom_command(TARGET r_audio_player POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory
     ${CMAKE_CURRENT_SOURCE_DIR}/skins
     $<TARGET_FILE_DIR:r_audio_player>/skins
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+    ${CMAKE_BINARY_DIR}/version.txt
+    $<TARGET_FILE_DIR:r_audio_player>/version.txt
 )
 
 install(TARGETS r_audio_player RUNTIME DESTINATION bin)
 install(DIRECTORY skins DESTINATION share/${APP_ID})
 install(FILES ${CMAKE_BINARY_DIR}/${APP_ID}.desktop DESTINATION share/applications)
 install(FILES resources/icons/app.png DESTINATION share/icons/hicolor/256x256/apps RENAME ${APP_ID}.png)
+install(FILES ${CMAKE_BINARY_DIR}/version.txt DESTINATION bin)
 
 if(WIN32)
     option(R_AUDIO_PLAYER_DEPLOY_AFTER_BUILD "Deploy runtime files after build" ON)

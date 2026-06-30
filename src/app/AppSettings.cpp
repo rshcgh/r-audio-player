@@ -11,6 +11,8 @@ namespace
     constexpr const char* kVolume = "playback/volume";
     constexpr const char* kCoverSize = "appearance/coverSize";
     constexpr const char* kShowTrackNumbers = "library/showTrackNumbers";
+    constexpr const char* kShowTrackArtists = "library/showTrackArtists";
+    constexpr const char* kShowTrackHeader = "appearance/showTrackHeader";
     constexpr const char* kTrackFormat = "appearance/trackFormat";
     constexpr const char* kShowCoverWindow = "appearance/showCoverWindow";
     constexpr const char* kShowVisualizer = "appearance/showVisualizer";
@@ -25,9 +27,12 @@ namespace
     constexpr const char* kIncludeIncompleteMetadata = "advanced/includeIncompleteMetadata";
     constexpr const char* kAbsoluteCoverCache = "advanced/absoluteCoverCache";
     constexpr const char* kDownloadLocation = "downloads/location";
+    constexpr const char* kCheckForUpdates = "downloads/checkForUpdates";
     constexpr const char* kVisualizerRefreshMs = "advanced/visualizerRefreshMs";
     constexpr const char* kVisualizerSlope = "advanced/visualizerSlopeDbPerOctave";
     constexpr const char* kVisualizerWeighting = "advanced/visualizerWeighting";
+    constexpr const char* kLowEndSaveMode = "lowend/saveMode";
+    constexpr const char* kSavedInterfaceMode = "lowend/savedInterfaceMode";
     constexpr const char* kOutputDeviceName = "playback/outputDeviceName";
     constexpr const char* kOutputSampleRate = "playback/outputSampleRate";
     constexpr const char* kOutputChannels = "playback/outputChannels";
@@ -69,6 +74,8 @@ void AppSettings::load()
     volume = std::clamp(s.value(kVolume, volume).toDouble(), 0.0, 1.0);
     coverSize = s.value(kCoverSize, coverSize).toInt();
     showTrackNumbers = s.value(kShowTrackNumbers, showTrackNumbers).toBool();
+    showTrackArtists = s.value(kShowTrackArtists, showTrackArtists).toBool();
+    showTrackHeader = s.value(kShowTrackHeader, showTrackHeader).toBool();
     trackFormat = s.value(kTrackFormat, trackFormat).toStringList();
     showCoverWindow = s.value(kShowCoverWindow, showCoverWindow).toBool();
     showVisualizer = s.value(kShowVisualizer, showVisualizer).toBool();
@@ -83,9 +90,13 @@ void AppSettings::load()
     includeIncompleteMetadata = s.value(kIncludeIncompleteMetadata, includeIncompleteMetadata).toBool();
     absoluteCoverCache = s.value(kAbsoluteCoverCache, absoluteCoverCache).toBool();
     downloadLocation = s.value(kDownloadLocation, downloadLocation).toString();
+    checkForUpdates = s.value(kCheckForUpdates, checkForUpdates).toBool();
     visualizerRefreshMs = std::clamp(s.value(kVisualizerRefreshMs, visualizerRefreshMs).toInt(), 1, 1000);
     visualizerSlopeDbPerOctave = std::clamp(s.value(kVisualizerSlope, visualizerSlopeDbPerOctave).toDouble(), -24.0, 24.0);
     visualizerWeighting = s.value(kVisualizerWeighting, visualizerWeighting).toString();
+    lowEndSaveMode = s.value(kLowEndSaveMode, lowEndSaveMode).toBool();
+    savedInterfaceMode = s.value(kSavedInterfaceMode, savedInterfaceMode).toString().toLower();
+    if (savedInterfaceMode != QStringLiteral("lowend")) savedInterfaceMode = QStringLiteral("gui");
     outputDeviceName = s.value(kOutputDeviceName, outputDeviceName).toString();
     outputSampleRate = std::clamp(s.value(kOutputSampleRate, outputSampleRate).toInt(), 8000, 384000);
     outputChannels = std::clamp(s.value(kOutputChannels, outputChannels).toInt(), 1, 8);
@@ -138,6 +149,8 @@ void AppSettings::save() const
     s.setValue(kVolume, volume);
     s.setValue(kCoverSize, coverSize);
     s.setValue(kShowTrackNumbers, showTrackNumbers);
+    s.setValue(kShowTrackArtists, showTrackArtists);
+    s.setValue(kShowTrackHeader, showTrackHeader);
     s.setValue(kTrackFormat, trackFormat);
     s.setValue(kShowCoverWindow, showCoverWindow);
     s.setValue(kShowVisualizer, showVisualizer);
@@ -152,9 +165,12 @@ void AppSettings::save() const
     s.setValue(kIncludeIncompleteMetadata, includeIncompleteMetadata);
     s.setValue(kAbsoluteCoverCache, absoluteCoverCache);
     s.setValue(kDownloadLocation, downloadLocation);
+    s.setValue(kCheckForUpdates, checkForUpdates);
     s.setValue(kVisualizerRefreshMs, visualizerRefreshMs);
     s.setValue(kVisualizerSlope, visualizerSlopeDbPerOctave);
     s.setValue(kVisualizerWeighting, visualizerWeighting);
+    s.setValue(kLowEndSaveMode, lowEndSaveMode);
+    s.setValue(kSavedInterfaceMode, savedInterfaceMode);
     s.setValue(kOutputDeviceName, outputDeviceName);
     s.setValue(kOutputSampleRate, outputSampleRate);
     s.setValue(kOutputChannels, outputChannels);
