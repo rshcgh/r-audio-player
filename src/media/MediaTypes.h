@@ -21,8 +21,10 @@ struct Track
     QStringList metadata;
     QString coverPath;
     QString releaseDate;
+    QString unsyncedLyrics;
     int releaseOrder = 0;
     bool remoteSite = false;
+    bool cdTrack = false;
 
     bool lastfmEligible() const
     {
@@ -54,8 +56,10 @@ struct Album
     bool variousArtists = false;
     QString coverPath;
     QString releaseDate;
+    QString unsyncedLyrics;
     int releaseOrder = 0;
     bool remoteSite = false;
+    bool cdTrack = false;
 
     QString displayArtist() const
     {

@@ -21,11 +21,17 @@
 #include <QTimer>
 #include <QTreeWidget>
 #include <QComboBox>
+#include <QFutureWatcher>
 #include <QSpinBox>
+#include <QElapsedTimer>
+
+#include <atomic>
+#include <memory>
 
 #include "app/AppSettings.h"
 #include "app/Skin.h"
 #include "audio/PlaybackEngine.h"
+#include "audio/LyricsSync.h"
 #include "media/LibraryScanner.h"
 #include "ui/ClickSlider.h"
 #include "ui/DspPanel.h"
@@ -33,6 +39,7 @@
 class QResizeEvent;
 class QDropEvent;
 class QScrollArea;
+class DiscordRichPresence;
 
 class MainWindow : public QMainWindow
 {
@@ -48,6 +55,7 @@ private:
     AppSettings* settings = nullptr;
     LibraryScanner library;
     PlaybackEngine player;
+    DiscordRichPresence* discordPresence = nullptr;
     QNetworkAccessManager network;
     QLineEdit* search = nullptr;
     QWidget* albumHost = nullptr;
@@ -58,10 +66,15 @@ private:
     QComboBox* playlists = nullptr;
     QTreeWidget* playlistTracks = nullptr;
     QTreeWidget* history = nullptr;
-    QTreeWidget* vibe = nullptr;
-    QPushButton* vibeRerollButton = nullptr;
-    QSpinBox* vibeRerollCount = nullptr;
+    QTreeWidget* miscSuggestions = nullptr;
+    QPushButton* miscRerollButton = nullptr;
+    QSpinBox* miscRerollCount = nullptr;
     QLabel* infoLabel = nullptr;
+    QLabel* lyricsLabel = nullptr;
+    QScrollArea* lyricsScroll = nullptr;
+    QWidget* infoPageWidget = nullptr;
+    QWidget* lyricsPanelWidget = nullptr;
+    QWidget* miscPageWidget = nullptr;
     QSplitter* librarySplitter = nullptr;
     QSplitter* trackToolsSplitter = nullptr;
     QTabWidget* toolsTabs = nullptr;
@@ -97,6 +110,9 @@ private:
     int currentTrackId = -1;
     bool seeking = false;
     bool scrobbledCurrentTrack = false;
+    QVector<int> activePlaylistTrackIds;
+    QVector<Track> activePlaylistTracks;
+    int activePlaylistCurrentIndex = -1;
     QTimer drivePollTimer;
     QTimer rescanDebounceTimer;
     QSet<QString> lastMountedRoots;
@@ -113,15 +129,39 @@ private:
     QPushButton* updateYesButton = nullptr;
     QPushButton* updateNoButton = nullptr;
     QPushButton* updateAskAgainButton = nullptr;
+    QPushButton* updateModeButton = nullptr;
     QString pendingUpdateTag;
     QString pendingUpdateAssetUrl;
     QString pendingUpdateAssetName;
+    QString pendingUpdateBaseAssetUrl;
+    QString pendingUpdateBaseAssetName;
+    QString pendingUpdateMlAssetUrl;
+    QString pendingUpdateMlAssetName;
     QString pendingUpdateNotes;
     QTimer fetchingOverlayTimer;
     int fetchingOverlayDots = 0;
+    QTimer lyricsStatusTimer;
+    int lyricsStatusDots = 0;
+    int lyricsStatusPercent = 0;
+    QElapsedTimer lyricsStatusElapsed;
+    qint64 lyricsStatusEstimateMs = 60000;
+    QTimer lyricsBuildStatusTimer;
+    int lyricsBuildStatusDots = 0;
+    QElapsedTimer lyricsBuildElapsed;
+    qint64 lyricsBuildEstimateMs = 0;
+    int lyricsBuildProgressValue = 0;
+    int lyricsBuildProgressMax = 0;
     QVector<int> selectedAlbumOrder;
     QVector<int> selectedTrackOrder;
     int absoluteFetchGeneration = 0;
+    int cdFetchGeneration = 0;
+    LyricsSyncResult currentLyrics;
+    int lyricsTrackId = -1;
+    int activeLyricIndex = -1;
+    std::shared_ptr<std::atomic_bool> lyricsSyncCancel;
+    std::shared_ptr<std::atomic_bool> lyricsBuildCancel;
+    QVector<int> pendingLyricsBuildTrackIds;
+    QSet<QString> declinedLyricsBuildTrackKeys;
 
     void buildUi();
     void connectUi();
@@ -132,17 +172,22 @@ private:
     void refreshCurrentTrackPresentation();
     void syncCurrentTrackSelection(int trackId);
     void selectAlbum(int albumIndex);
-    void playTrackId(int id, bool fillAutoplayQueue = true);
+    void playTrackId(int id, bool fillAutoplayQueue = true, bool startPlayback = true);
     void enqueueTrackId(int id, bool next);
+    void clearActivePlaylistPlayback();
+    bool playPreviousInActivePlaylist();
     void playNextInAlbum();
+    bool playPreviousFromHistory();
     void ensureAutoplayQueue();
     void openSettings();
     void applySettings(const AppSettings& value);
     void applySkinAndBackground();
     void refreshBackground(QWidget* target) const;
+    void applyTargetDialogLook(QWidget* dialog) const;
     void updatePlaybackState(PlaybackEngine::State state);
     void updateNowPlaying(const Track& track);
     void updatePosition(qint64 cursorMs, qint64 lengthMs);
+    void refreshDiscordPresence(qint64 positionMs = -1, bool forceTimestamp = false);
     void showCoverWindow();
     Track selectedTrack() const;
     int selectedTrackId() const;
@@ -157,15 +202,34 @@ private:
     void refreshNowPlayingBalance();
     void refreshAbsoluteAlbumDownloadButtons();
     void refreshAbsoluteTrackDownloadButtons();
+    void refreshVisibleAlbumIcons();
     void refreshTrackHeader();
     void refreshPlayPauseButton();
     void refreshInfoTab(const Track& track);
-    void populateVibe();
+    bool lyricsPanelActive() const;
+    void startLyricsSync(const Track& track);
+    void startLyricsSyncForCurrentTrack();
+    void refreshLyricsTab(qint64 cursorMs = -1);
+    void updateLyricsPosition(qint64 cursorMs);
+    void updateLyricsSyncStatusText();
+    void setLyricsSyncStatusVisible(bool running);
+    void updateLyricsBuildPromptText();
+    void updateLyricsBuildStatusText();
+    void setLyricsBuildStatusVisible(bool running);
+    void togglePendingLyricsBuildMode();
+    void cancelLyricsSync();
+    void promptBuildLyricsForUncachedTracks();
+    void startPendingLyricsBuild();
+    void populateMiscSuggestions();
     void refreshToolButtonLabels();
+    void refreshAuxiliaryPanelLayout();
+    void syncAuxiliaryTreeColumns(QTreeWidget* tree, int numberColumn, int titleColumn, int durationColumn, int actionColumn);
     bool compactAlbumDownloadButtons() const;
     void tuneAbsoluteDownloadButton(QPushButton* button, bool downloaded) const;
     QVector<int> sortedAlbumIndexes() const;
     void fetchAbsoluteAudio();
+    void fetchCdAudio();
+    QVector<Track> probeCdAudio() const;
     QVector<Track> parseAbsoluteAudioPage(const QByteArray& bytes) const;
     QVector<Track> parseAbsoluteReleasePage(const QByteArray& bytes, const QString& releaseUrl, const QString& releaseTitleFallback, int releaseOrder) const;
     QPixmap albumIconForAlbum(const Album& album);
@@ -193,12 +257,23 @@ private:
     void setAbsoluteFetching(bool enabled);
     void updateFetchingOverlayGeometry();
     void checkForUpdates();
-    void showUpdateOverlay(const QString& tag, const QString& name, const QString& url, const QString& notes);
+    void showUpdateOverlay(const QString& tag, const QString& baseName, const QString& baseUrl, const QString& mlName, const QString& mlUrl, const QString& notes);
+    void showUpdateVariantOverlay();
     void hideUpdateOverlay();
     void setUpdateBackdropBlur(bool enabled);
     void installPendingUpdate();
     void updateUpdateOverlayGeometry();
     void updateNowPlayingChipForSkin(const Skin& skin);
+    QVector<Track> localSelectedOrCurrentTracks() const;
+    void editSelectedTags();
+    void fillMissingSelectedTags();
+    void renameSelectedFilesFromTags();
+    void ripCd();
+    void lookupCd();
+    void ejectCd();
+    void convertSelectedFiles();
+    void verifySelectedFiles();
+    void findDuplicateTracks();
     void createPlaylist();
     void initDriveWatcher();
     void checkMountedVolumes();
@@ -213,11 +288,12 @@ private:
     QVector<Track> selectedPlaylistSourceTracks() const;
     QVector<Track> tracksFromPlaylistDrop(const QDropEvent* event) const;
     void appendTracksToSelectedPlaylist(const QVector<Track>& tracks);
-    void playTracks(const QVector<Track>& tracks);
+    void playTracks(const QVector<Track>& tracks, int startIndex = 0);
     void deleteSelectedPlaylist();
     QString selectedPlaylistPath() const;
     QString playlistDir() const;
     Track trackForPath(const QString& path) const;
     int trackNumberWidth(int albumIndex) const;
     void migrateAbsoluteDownloads(const AppSettings& from, const AppSettings& to) const;
+    void applySecretMutilation();
 };

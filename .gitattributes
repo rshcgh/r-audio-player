@@ -1,5 +1,12 @@
-src/app/AppSettings.h text eol=lf linguist-language=C++
-src/app/ReleaseNotes.h text eol=lf linguist-language=C++
-src/media/MediaTypes.h text eol=lf linguist-language=C++
-src/lowend/*.c text eol=lf linguist-language=C
-src/lowend/*.h text eol=lf linguist-language=C
+*.c text eol=lf linguist-language=C
+*.cpp text eol=lf linguist-language=C++
+*.cc text eol=lf linguist-language=C++
+*.cxx text eol=lf linguist-language=C++
+*.h text eol=lf linguist-language=C++
+*.hpp text eol=lf linguist-language=C++
+*.hh text eol=lf linguist-language=C++
+*.hxx text eol=lf linguist-language=C++
+
+*.py text eol=lf linguist-language=Python
+*.pyw text eol=lf linguist-language=Python
+*.lua text eol=lf linguist-language=Lua

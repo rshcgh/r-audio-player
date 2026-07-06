@@ -1,7 +1,11 @@
 #include "media/AudioDecoder.h"
 
+#include "cd/RipCore.h"
+
 #include <QFile>
 #include <QIODevice>
+#include <QUrl>
+#include <QUrlQuery>
 
 #include <algorithm>
 #include <cerrno>
@@ -110,6 +114,150 @@ namespace
         return data->file.pos();
     }
 
+
+    bool parseCdPath(const QString& path, QString& drive, int& track)
+    {
+        if (!path.startsWith(QStringLiteral("rapcd://"), Qt::CaseInsensitive))
+        {
+            return false;
+        }
+
+        const QUrl url(path);
+        const QUrlQuery query(url);
+        track = query.queryItemValue(QStringLiteral("track")).toInt();
+        drive = query.queryItemValue(QStringLiteral("drive"));
+        return track > 0;
+    }
+
+    QVector<float> resampleCdPcm(const unsigned char* bytes, size_t byteCount, int targetSampleRate, int targetChannels)
+    {
+        constexpr int cdSampleRate = 44100;
+        constexpr int cdChannels = 2;
+        const qint64 sourceFrames = qint64(byteCount / 4);
+        QVector<float> source;
+        source.resize(sourceFrames * cdChannels);
+
+        for (qint64 frame = 0; frame < sourceFrames; ++frame)
+        {
+            for (int channel = 0; channel < cdChannels; ++channel)
+            {
+                const qint64 offset = frame * 4 + channel * 2;
+                const qint16 value = qint16(quint16(bytes[offset]) | (quint16(bytes[offset + 1]) << 8));
+                source[frame * cdChannels + channel] = float(value) / 32768.0f;
+            }
+        }
+
+        if (sourceFrames <= 0)
+        {
+            return {};
+        }
+
+        if (targetChannels <= 0)
+        {
+            targetChannels = 2;
+        }
+
+        if (targetSampleRate <= 0)
+        {
+            targetSampleRate = cdSampleRate;
+        }
+
+        const qint64 targetFrames = qMax<qint64>(1, sourceFrames * qint64(targetSampleRate) / cdSampleRate);
+        QVector<float> out;
+        out.resize(targetFrames * targetChannels);
+
+        for (qint64 frame = 0; frame < targetFrames; ++frame)
+        {
+            const double sourcePosition = double(frame) * double(cdSampleRate) / double(targetSampleRate);
+            const qint64 index = qBound<qint64>(0, qint64(sourcePosition), sourceFrames - 1);
+            const qint64 next = qMin<qint64>(index + 1, sourceFrames - 1);
+            const float mix = float(sourcePosition - double(index));
+            const float left = source[index * 2] + (source[next * 2] - source[index * 2]) * mix;
+            const float right = source[index * 2 + 1] + (source[next * 2 + 1] - source[index * 2 + 1]) * mix;
+
+            if (targetChannels == 1)
+            {
+                out[frame] = (left + right) * 0.5f;
+            }
+            else
+            {
+                out[frame * targetChannels] = left;
+                out[frame * targetChannels + 1] = right;
+
+                for (int channel = 2; channel < targetChannels; ++channel)
+                {
+                    out[frame * targetChannels + channel] = 0.0f;
+                }
+            }
+        }
+
+        return out;
+    }
+
+    DecodedAudio decodeCdTrack(const QString& path, int targetSampleRate, int targetChannels)
+    {
+        DecodedAudio result;
+        result.sampleRate = targetSampleRate;
+        result.channels = targetChannels;
+        QString drive;
+        int trackNumber = 0;
+
+        if (!parseCdPath(path, drive, trackNumber))
+        {
+            result.error = QStringLiteral("invalid cd track path");
+            return result;
+        }
+
+        QByteArray driveBytes = QFile::encodeName(drive);
+        RapCdRipRequest request{};
+        request.backend = RAP_CD_BACKEND_RCD;
+        request.drive = driveBytes.isEmpty() ? NULL : driveBytes.constData();
+        RapCdDiscInfo disc{};
+
+        if (!rap_cd_probe_disc(&request, &disc))
+        {
+            result.error = QStringLiteral("could not read audio cd");
+            return result;
+        }
+
+        const RapCdTrackInfo* selected = nullptr;
+        for (int i = 0; i < disc.track_count; ++i)
+        {
+            if (disc.tracks[i].number == trackNumber)
+            {
+                selected = &disc.tracks[i];
+                break;
+            }
+        }
+
+        if (!selected)
+        {
+            result.error = QStringLiteral("cd track not found");
+            return result;
+        }
+
+        const size_t byteCount = size_t(selected->frames) * 2352u;
+        QByteArray pcm;
+        pcm.resize(qsizetype(byteCount));
+        size_t readBytes = 0;
+        char error[512] = {};
+
+        if (!rap_cd_read_track_pcm(&request, trackNumber, reinterpret_cast<unsigned char*>(pcm.data()), byteCount, &readBytes, &disc, error, sizeof(error)))
+        {
+            result.error = QString::fromUtf8(error[0] ? error : "could not read cd track");
+            return result;
+        }
+
+        result.samples = resampleCdPcm(reinterpret_cast<const unsigned char*>(pcm.constData()), readBytes, targetSampleRate, targetChannels);
+
+        if (result.samples.isEmpty())
+        {
+            result.error = QStringLiteral("empty cd track");
+        }
+
+        return result;
+    }
+
     DecodedAudio decodeWithMiniaudio(const QString& path, int targetSampleRate, int targetChannels)
     {
         DecodedAudio result;
@@ -201,6 +349,11 @@ namespace
 
 DecodedAudio AudioDecoder::decode(const QString& path, int targetSampleRate, int targetChannels)
 {
+    if (path.startsWith(QStringLiteral("rapcd://"), Qt::CaseInsensitive))
+    {
+        return decodeCdTrack(path, targetSampleRate, targetChannels);
+    }
+
     const bool remote = path.startsWith(QStringLiteral("http://"), Qt::CaseInsensitive) || path.startsWith(QStringLiteral("https://"), Qt::CaseInsensitive);
     DecodedAudio preferred = remote ? DecodedAudio{} : decodeWithMiniaudio(path, targetSampleRate, targetChannels);
 

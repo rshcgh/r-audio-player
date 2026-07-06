@@ -37,6 +37,17 @@ namespace
         buffer.open(QIODevice::ReadOnly);
         QImageReader reader(&buffer);
         reader.setAutoTransform(true);
+
+        if (size > 0)
+        {
+            const QSize sourceSize = reader.size();
+
+            if (sourceSize.isValid())
+            {
+                reader.setScaledSize(sourceSize.scaled(size, size, Qt::KeepAspectRatio));
+            }
+        }
+
         const QImage image = reader.read();
         QPixmap pixmap = QPixmap::fromImage(image);
 
@@ -219,6 +230,17 @@ namespace
 
             QImageReader reader(file.absoluteFilePath());
             reader.setAutoTransform(true);
+
+            if (size > 0)
+            {
+                const QSize sourceSize = reader.size();
+
+                if (sourceSize.isValid())
+                {
+                    reader.setScaledSize(sourceSize.scaled(size, size, Qt::KeepAspectRatio));
+                }
+            }
+
             QImage image = reader.read();
 
             if (image.isNull())

@@ -41,9 +41,11 @@ public:
 
 public Q_SLOTS:
     void playNow(const Track& track);
+    void playNowPaused(const Track& track);
     void enqueue(const Track& track);
     void enqueueNext(const Track& track);
     void clearQueue();
+    void setQueue(const QVector<Track>& tracks);
     void shuffleQueue();
     void reverseQueue();
     void dedupeQueue();
@@ -72,6 +74,8 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl;
 
+    bool startOutputDevice();
+    void stopOutputDevice();
     void setState(State value);
     void setCurrentSource(const Track& track, std::shared_ptr<void> source, bool startPlayback);
     void beginPreload();

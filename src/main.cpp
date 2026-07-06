@@ -1,6 +1,7 @@
 #include <QApplication>
 #include <QCoreApplication>
 #include <QUrl>
+#include <QUrlQuery>
 #include <QSettings>
 #include <QRegularExpression>
 #include <QNetworkRequest>
@@ -10,8 +11,11 @@
 #include <QCryptographicHash>
 #include <QCursor>
 #include <QDir>
+#include <QDirIterator>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
+#include <QFileDevice>
 #include <QGuiApplication>
 #include <QHash>
 #include <QFont>
@@ -39,9 +43,12 @@
 #include <memory>
 
 #include "app/AppSettings.h"
+#include "app/DiscordRichPresence.h"
 #include "app/ReleaseNotes.h"
+#include "app/PortablePaths.h"
 #include "app/Skin.h"
 #include "audio/PlaybackEngine.h"
+#include "cd/RipCore.h"
 #include "media/LibraryScanner.h"
 #include "lowend/LowEndLexer.h"
 #include "lowend/LowEndValue.h"
@@ -52,7 +59,7 @@
 #endif
 
 #ifndef APP_VERSION
-#define APP_VERSION "2.1"
+#define APP_VERSION "2.2.0"
 #endif
 
 namespace
@@ -160,6 +167,24 @@ namespace
     QString escapedPowerShellSingleQuoted(QString value)
     {
         return value.replace(QLatin1Char('\''), QStringLiteral("''"));
+    }
+
+
+    QString escapedShellSingleQuoted(QString value)
+    {
+        value.replace(QLatin1Char('\''), QStringLiteral("'\\''"));
+        return QStringLiteral("'%1'").arg(value);
+    }
+
+    QString platformUpdateAssetName(bool ml)
+    {
+#if defined(Q_OS_WIN)
+        return ml ? QStringLiteral("r-audio-player-windows-ml.zip") : QStringLiteral("r-audio-player-windows.zip");
+#elif defined(Q_OS_MACOS)
+        return ml ? QStringLiteral("r-audio-player-macos-ml.zip") : QStringLiteral("r-audio-player-macos.zip");
+#else
+        return ml ? QStringLiteral("r-audio-player-linux-ml.zip") : QStringLiteral("r-audio-player-linux.zip");
+#endif
     }
 
 
@@ -301,6 +326,13 @@ namespace
             });
             QObject::connect(&player, &PlaybackEngine::trackStarted, this, [this](const Track& track) {
                 write(QStringLiteral("playing: %1 - %2").arg(track.title, track.displayArtist()));
+                refreshDiscordPresence(true);
+            });
+            QObject::connect(&player, &PlaybackEngine::stateChanged, this, [this] {
+                refreshDiscordPresence(false);
+            });
+            QObject::connect(&player, &PlaybackEngine::positionChanged, this, [this] {
+                refreshDiscordPresence(false);
             });
             QObject::connect(&player, &PlaybackEngine::queueChanged, this, [this](const QVector<Track>& tracks) {
                 write(QStringLiteral("queue: %1").arg(tracks.size()));
@@ -309,29 +341,33 @@ namespace
                 write(QStringLiteral("error: %1").arg(message));
             });
             write(QStringLiteral("r audio player low-end mode"));
-            write(QStringLiteral("commands use a reusable c lexer, quotes, ranges, and aliases"));
-            write(QStringLiteral("try: albums, tracks 1, play 1, queue 2 all, absolute fetch, playlists, settings, mode, help"));
+            write(QStringLiteral("commands use a c lexer, quotes, ranges, and aliases"));
+            write(QStringLiteral("try: albums, tracks 1, play 1, queue 2 all, cd scan, absolute fetch, playlists, settings, mode, help"));
             QTimer::singleShot(0, this, [this] { scan(); });
-#if defined(Q_OS_WIN)
             if (settings.checkForUpdates)
             {
                 QTimer::singleShot(1500, this, [this] { checkForUpdates(false); });
             }
-#endif
         }
 
     private:
         AppSettings settings;
         LibraryScanner library;
         PlaybackEngine player;
+        DiscordRichPresence discordPresence;
         QNetworkAccessManager network;
         int absoluteFetchGeneration = 0;
         QSet<QString> pendingAbsoluteDownloads;
         QString pendingUpdateTag;
         QString pendingUpdateAssetUrl;
         QString pendingUpdateAssetName;
+        QString pendingUpdateBaseAssetUrl;
+        QString pendingUpdateBaseAssetName;
+        QString pendingUpdateMlAssetUrl;
+        QString pendingUpdateMlAssetName;
         QString pendingUpdateNotes;
         int updateDownloadLastPercent = -1;
+        QElapsedTimer secretTimer;
         QPlainTextEdit* output = nullptr;
         LowEndInputLine* input = nullptr;
 
@@ -349,6 +385,26 @@ namespace
             }
 
             QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+        }
+
+        void secretCommand()
+        {
+            const bool repeat = secretTimer.isValid() && secretTimer.elapsed() <= 60000;
+            secretTimer.restart();
+
+            if (repeat)
+            {
+                qApp->setProperty("restartMutilatedGuiMode", true);
+                QTimer::singleShot(120, qApp, &QCoreApplication::quit);
+                return;
+            }
+
+            write(QStringLiteral("there's nothing here"));
+            write(QStringLiteral("... well, maybe there is, but ..."));
+            write(QStringLiteral("how can you be sure, you know?"));
+            write(QStringLiteral("... you know what i mean; you have to try to know, at least with most things from what i know."));
+            write(QStringLiteral("it's all a circle after all."));
+            write(QStringLiteral("oh, by the way, i'm always listening ... *wink*"));
         }
 
         void scan()
@@ -782,7 +838,6 @@ namespace
 
         void checkForUpdates(bool manual)
         {
-#if defined(Q_OS_WIN)
             if (!settings.checkForUpdates && !manual)
             {
                 return;
@@ -831,8 +886,10 @@ namespace
                     return;
                 }
 
-                QString assetName;
-                QString assetUrl;
+                QString baseName;
+                QString baseUrl;
+                QString mlName;
+                QString mlUrl;
                 const QJsonArray assets = root.value(QStringLiteral("assets")).toArray();
 
                 for (const QJsonValue& value : assets)
@@ -840,50 +897,52 @@ namespace
                     const QJsonObject asset = value.toObject();
                     const QString name = asset.value(QStringLiteral("name")).toString();
                     const QString url = asset.value(QStringLiteral("browser_download_url")).toString();
-                    const QString lower = name.toLower();
 
-                    if (url.isEmpty() || !lower.endsWith(QStringLiteral(".zip")))
+                    if (url.isEmpty())
                     {
                         continue;
                     }
 
-                    if (assetUrl.isEmpty() || lower.contains(QStringLiteral("windows")) || lower.contains(QStringLiteral("win")))
+                    if (name.compare(platformUpdateAssetName(false), Qt::CaseInsensitive) == 0)
                     {
-                        assetName = name;
-                        assetUrl = url;
+                        baseName = name;
+                        baseUrl = url;
                     }
-
-                    if (lower.contains(QStringLiteral("windows")) || lower.contains(QStringLiteral("win")))
+                    else if (name.compare(platformUpdateAssetName(true), Qt::CaseInsensitive) == 0)
                     {
-                        break;
+                        mlName = name;
+                        mlUrl = url;
                     }
                 }
 
                 pendingUpdateTag = tag;
-                pendingUpdateAssetName = assetName;
-                pendingUpdateAssetUrl = assetUrl;
+                pendingUpdateBaseAssetName = baseName;
+                pendingUpdateBaseAssetUrl = baseUrl;
+                pendingUpdateMlAssetName = mlName;
+                pendingUpdateMlAssetUrl = mlUrl;
+                pendingUpdateAssetName = !baseUrl.isEmpty() ? baseName : mlName;
+                pendingUpdateAssetUrl = !baseUrl.isEmpty() ? baseUrl : mlUrl;
                 pendingUpdateNotes = notes;
                 pendingUpdateNotes.replace(QChar(0x2014), QLatin1Char('-'));
-                write(QStringLiteral("version %1 is available; install with update install or skip with update no").arg(tag));
+                QStringList options;
+                if (!pendingUpdateBaseAssetUrl.isEmpty()) options << QStringLiteral("base");
+                if (!pendingUpdateMlAssetUrl.isEmpty()) options << QStringLiteral("base + ml");
+                write(QStringLiteral("version %1 is available; install with update install%2 or skip with update no").arg(tag, options.isEmpty() ? QString() : QStringLiteral(" (") + options.join(QStringLiteral(", ")) + QStringLiteral(")")));
                 if (!pendingUpdateNotes.isEmpty())
                 {
                     write(QStringLiteral("release notes:"));
                     write(pendingUpdateNotes);
                 }
 
-                if (assetUrl.isEmpty())
+                if (pendingUpdateBaseAssetUrl.isEmpty() && pendingUpdateMlAssetUrl.isEmpty())
                 {
                     write(QStringLiteral("no release zip was found"));
                 }
             });
-#else
-            Q_UNUSED(manual)
-#endif
         }
 
         void installPendingUpdate()
         {
-#if defined(Q_OS_WIN)
             if (pendingUpdateAssetUrl.isEmpty())
             {
                 write(QStringLiteral("no pending release zip; run update check"));
@@ -893,7 +952,7 @@ namespace
             write(QStringLiteral("downloading update ..."));
             flushOutput();
             updateDownloadLastPercent = -1;
-            const QString updateDir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + QStringLiteral("/updates");
+            const QString updateDir = PortablePaths::updatesDir();
             QDir().mkpath(updateDir);
             const QString safeName = pendingUpdateAssetName.isEmpty() ? QStringLiteral("r_audio_player_update.zip") : QFileInfo(pendingUpdateAssetName).fileName();
             const QString zipPath = QDir(updateDir).filePath(safeName);
@@ -938,7 +997,11 @@ namespace
                 const QString targetDir = QCoreApplication::applicationDirPath();
                 const QString exePath = QCoreApplication::applicationFilePath();
                 const QString extractDir = QDir(updateDir).filePath(QStringLiteral("extracted"));
+#if defined(Q_OS_WIN)
                 const QString scriptPath = QDir(updateDir).filePath(QStringLiteral("apply-update.ps1"));
+#else
+                const QString scriptPath = QDir(updateDir).filePath(QStringLiteral("apply-update.sh"));
+#endif
                 QFile script(scriptPath);
 
                 if (!script.open(QIODevice::WriteOnly | QIODevice::Text))
@@ -948,6 +1011,7 @@ namespace
                 }
 
                 QTextStream out(&script);
+#if defined(Q_OS_WIN)
                 out << QStringLiteral("$pidToWait = %1\n").arg(QCoreApplication::applicationPid());
                 out << QStringLiteral("$zip = '%1'\n").arg(escapedPowerShellSingleQuoted(QDir::toNativeSeparators(zipPath)));
                 out << QStringLiteral("$target = '%1'\n").arg(escapedPowerShellSingleQuoted(QDir::toNativeSeparators(targetDir)));
@@ -962,12 +1026,34 @@ namespace
                 out << QStringLiteral("if ($children.Count -eq 1 -and $dirs.Count -eq 1) { $source = $dirs[0].FullName } else { $source = $extract }\n");
                 out << QStringLiteral("Get-ChildItem -LiteralPath $source -Force | Where-Object { $_.Name -ne '.github' -and $_.Name -ne '.vscode' } | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $target -Recurse -Force }\n");
                 out << QStringLiteral("Start-Process -FilePath $exe\n");
+#else
+                out << QStringLiteral("pid_to_wait=%1\n").arg(QCoreApplication::applicationPid());
+                out << QStringLiteral("zip=%1\n").arg(escapedShellSingleQuoted(zipPath));
+                out << QStringLiteral("target=%1\n").arg(escapedShellSingleQuoted(targetDir));
+                out << QStringLiteral("exe=%1\n").arg(escapedShellSingleQuoted(exePath));
+                out << QStringLiteral("extract=%1\n").arg(escapedShellSingleQuoted(extractDir));
+                out << QStringLiteral("while kill -0 \"$pid_to_wait\" 2>/dev/null; do sleep 0.25; done\n");
+                out << QStringLiteral("rm -rf \"$extract\"\n");
+                out << QStringLiteral("mkdir -p \"$extract\"\n");
+                out << QStringLiteral("if command -v unzip >/dev/null 2>&1; then unzip -oq \"$zip\" -d \"$extract\"; else open \"$zip\" 2>/dev/null || xdg-open \"$zip\" 2>/dev/null || true; exit 0; fi\n");
+                out << QStringLiteral("set -- \"$extract\"/*\n");
+                out << QStringLiteral("if [ \"$#\" -eq 1 ] && [ -d \"$1\" ]; then source=\"$1\"; else source=\"$extract\"; fi\n");
+                out << QStringLiteral("find \"$source\" -mindepth 1 -maxdepth 1 ! -name '.github' ! -name '.vscode' -exec cp -Rf {} \"$target\" \\;\n");
+                out << QStringLiteral("chmod +x \"$exe\" 2>/dev/null || true\n");
+                out << QStringLiteral("\"$exe\" >/dev/null 2>&1 &\n");
+#endif
                 script.close();
+#if !defined(Q_OS_WIN)
+                QFile::setPermissions(scriptPath, QFile::permissions(scriptPath) | QFileDevice::ExeOwner | QFileDevice::ExeGroup | QFileDevice::ExeOther);
+#endif
                 write(QStringLiteral("installing update ..."));
+#if defined(Q_OS_WIN)
                 QProcess::startDetached(QStringLiteral("powershell.exe"), QStringList{ QStringLiteral("-NoProfile"), QStringLiteral("-ExecutionPolicy"), QStringLiteral("Bypass"), QStringLiteral("-File"), QDir::toNativeSeparators(scriptPath) });
+#else
+                QProcess::startDetached(QStringLiteral("/bin/sh"), QStringList{ scriptPath });
+#endif
                 QCoreApplication::quit();
             });
-#endif
         }
 
 
@@ -996,7 +1082,6 @@ namespace
 
         void updateCommand(QStringList parts)
         {
-#if defined(Q_OS_WIN)
             if (parts.isEmpty())
             {
                 write(QStringLiteral("local version: %1").arg(appVersionText()));
@@ -1007,7 +1092,7 @@ namespace
                     write(QStringLiteral("pending update: %1").arg(pendingUpdateTag));
                 }
 
-                write(QStringLiteral("update check|install|no|on|off"));
+                write(QStringLiteral("update check|install [base|ml]|no|on|off"));
                 return;
             }
 
@@ -1019,6 +1104,22 @@ namespace
             }
             else if (commandMatches(action, "install|yes|y|apply"))
             {
+                const QString variant = parts.isEmpty() ? QString() : parts.first().toLower();
+                if (variant == QStringLiteral("ml") || variant == QStringLiteral("full") || variant == QStringLiteral("base+ml") || variant == QStringLiteral("base-ml"))
+                {
+                    pendingUpdateAssetName = pendingUpdateMlAssetName;
+                    pendingUpdateAssetUrl = pendingUpdateMlAssetUrl;
+                }
+                else if (variant == QStringLiteral("base"))
+                {
+                    pendingUpdateAssetName = pendingUpdateBaseAssetName;
+                    pendingUpdateAssetUrl = pendingUpdateBaseAssetUrl;
+                }
+                else if (pendingUpdateAssetUrl.isEmpty())
+                {
+                    pendingUpdateAssetName = !pendingUpdateBaseAssetUrl.isEmpty() ? pendingUpdateBaseAssetName : pendingUpdateMlAssetName;
+                    pendingUpdateAssetUrl = !pendingUpdateBaseAssetUrl.isEmpty() ? pendingUpdateBaseAssetUrl : pendingUpdateMlAssetUrl;
+                }
                 installPendingUpdate();
             }
             else if (commandMatches(action, "no|skip"))
@@ -1040,7 +1141,7 @@ namespace
 
                 if (!parseBoolValue(action, &value))
                 {
-                    write(QStringLiteral("update check|install|no|on|off"));
+                    write(QStringLiteral("update check|install [base|ml]|no|on|off"));
                     return;
                 }
 
@@ -1048,10 +1149,6 @@ namespace
                 saveSettings();
                 write(QStringLiteral("check updates: %1").arg(boolText(settings.checkForUpdates)));
             }
-#else
-            Q_UNUSED(parts)
-            write(QStringLiteral("updates are only available on windows"));
-#endif
         }
 
         void fetchAbsoluteAudio()
@@ -1445,6 +1542,355 @@ namespace
             else
             {
                 write(QStringLiteral("usage: absolute fetch|albums|tracks|play|queue|download|remove|downloaded"));
+            }
+        }
+
+        QVector<Track> probeCdAudio(const QString& requestedDrive = QString()) const
+        {
+            RapCdRipRequest request{};
+            request.backend = RAP_CD_BACKEND_RCD;
+            QByteArray driveBytes = QFile::encodeName(requestedDrive.trimmed());
+            request.drive = driveBytes.isEmpty() ? nullptr : driveBytes.constData();
+            RapCdDiscInfo disc{};
+            QVector<Track> result;
+
+            if (!rap_cd_probe_disc(&request, &disc))
+            {
+#ifdef Q_OS_MACOS
+                QDir volumes(QStringLiteral("/Volumes"));
+                const QFileInfoList roots = volumes.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name);
+
+                for (const QFileInfo& root : roots)
+                {
+                    QStringList files;
+                    QDirIterator it(root.absoluteFilePath(), QStringList{ QStringLiteral("*.aif"), QStringLiteral("*.aiff"), QStringLiteral("*.cdda") }, QDir::Files, QDirIterator::NoIteratorFlags);
+
+                    while (it.hasNext())
+                    {
+                        files << it.next();
+                    }
+
+                    files.sort(Qt::CaseInsensitive);
+
+                    if (files.isEmpty())
+                    {
+                        continue;
+                    }
+
+                    const QString albumTitle = root.fileName().isEmpty() ? QStringLiteral("audio cd") : root.fileName();
+                    const int numberWidth = qMax(2, QString::number(files.size()).size());
+
+                    for (int i = 0; i < files.size(); ++i)
+                    {
+                        const QFileInfo info(files.at(i));
+                        Track track;
+                        track.discNo = 1;
+                        track.trackNo = unsigned(i + 1);
+                        track.album = albumTitle;
+                        track.albumArtist = QStringLiteral("unknown artist");
+                        track.title = info.completeBaseName().simplified();
+                        track.title.remove(QRegularExpression(QStringLiteral("^\\s*\\d+\\s*[-._ ]*")));
+                        if (track.title.isEmpty())
+                        {
+                            track.title = QStringLiteral("track %1").arg(i + 1, numberWidth, 10, QChar('0'));
+                        }
+                        track.artists = { QStringLiteral("unknown artist") };
+                        track.path = info.absoluteFilePath();
+                        track.metadataComplete = true;
+                        track.releaseDate = QStringLiteral("cd") + root.fileName();
+                        track.cdTrack = true;
+                        track.metadata << QStringLiteral("source: cd");
+                        track.metadata << QStringLiteral("cd.file: true");
+                        track.metadata << QStringLiteral("cd.drive: %1").arg(root.absoluteFilePath());
+                        track.metadata << QStringLiteral("cd.track: %1").arg(i + 1);
+                        result << track;
+                    }
+                }
+#endif
+                return result;
+            }
+
+            const QString drive = QFile::decodeName(disc.drive);
+            const QString albumTitle = QString::fromUtf8(disc.album_title[0] ? disc.album_title : "audio cd");
+            const QString albumArtist = QString::fromUtf8(disc.album_artist[0] ? disc.album_artist : "unknown artist");
+            const QString discId = QString::fromUtf8(disc.disc_id);
+
+            for (int i = 0; i < disc.track_count; ++i)
+            {
+                const RapCdTrackInfo& source = disc.tracks[i];
+                QUrl url;
+                url.setScheme(QStringLiteral("rapcd"));
+                url.setHost(QStringLiteral("track"));
+                QUrlQuery query;
+                query.addQueryItem(QStringLiteral("track"), QString::number(source.number));
+                if (!drive.isEmpty())
+                {
+                    query.addQueryItem(QStringLiteral("drive"), drive);
+                }
+                if (!discId.isEmpty())
+                {
+                    query.addQueryItem(QStringLiteral("disc"), discId);
+                }
+                url.setQuery(query);
+
+                Track track;
+                track.discNo = 1;
+                track.trackNo = unsigned(source.number);
+                track.durationMs = qint64(source.frames) * 588 * 1000 / 44100;
+                track.album = albumTitle;
+                track.albumArtist = albumArtist;
+                track.title = QString::fromUtf8(source.title[0] ? source.title : "track").simplified();
+                if (track.title.isEmpty())
+                {
+                    track.title = QStringLiteral("track %1").arg(source.number, 2, 10, QChar('0'));
+                }
+                const QString artist = QString::fromUtf8(source.artist[0] ? source.artist : disc.album_artist).simplified();
+                track.artists = { artist.isEmpty() ? albumArtist : artist };
+                track.path = url.toString();
+                track.metadataComplete = true;
+                track.releaseDate = QStringLiteral("cd") + discId;
+                track.cdTrack = true;
+                track.metadata << QStringLiteral("source: cd");
+                track.metadata << QStringLiteral("cd.drive: %1").arg(drive.isEmpty() ? QStringLiteral("auto") : drive);
+                track.metadata << QStringLiteral("cd.disc id: %1").arg(discId);
+                track.metadata << QStringLiteral("cd.track: %1").arg(source.number);
+                track.metadata << QStringLiteral("cd.start lba: %1").arg(source.start_lba);
+                track.metadata << QStringLiteral("cd.end lba: %1").arg(source.end_lba);
+                track.metadata << QStringLiteral("audio.sample rate: 44100 hz");
+                track.metadata << QStringLiteral("audio.channels: 2");
+                result << track;
+            }
+
+            return result;
+        }
+
+        void fetchCdAudio(const QString& drive = QString())
+        {
+            write(QStringLiteral("scanning cd ..."));
+            flushOutput();
+            const QVector<Track> tracks = probeCdAudio(drive);
+            library.setCdTracks(tracks);
+
+            if (tracks.isEmpty())
+            {
+                write(QStringLiteral("no playable cd tracks found"));
+                return;
+            }
+
+            write(QStringLiteral("cd ready: %1 tracks").arg(tracks.size()));
+            write(QStringLiteral("try: cd albums, cd tracks 1, cd play 1"));
+        }
+
+        QVector<int> cdAlbumIndexes(const QString& filter = QString()) const
+        {
+            QVector<int> result;
+            const QString needle = filter.trimmed().toLower();
+
+            for (int i = 0; i < library.albums().size(); ++i)
+            {
+                const Album& album = library.albums().at(i);
+
+                if (!album.cdTrack)
+                {
+                    continue;
+                }
+
+                const QString line = QStringLiteral("%1 - %2").arg(album.title, album.displayArtist()).toLower();
+
+                if (needle.isEmpty() || line.contains(needle))
+                {
+                    result << i;
+                }
+            }
+
+            return result;
+        }
+
+        int parseCdAlbumIndex(const QStringList& parts, int pos, bool* ok) const
+        {
+            const QVector<int> albums = cdAlbumIndexes();
+
+            if (pos < 0 || pos >= parts.size())
+            {
+                if (ok) *ok = false;
+                return -1;
+            }
+
+            bool numericOk = false;
+            const int visibleIndex = parseOneBased(parts.at(pos), &numericOk);
+
+            if (numericOk && visibleIndex >= 0 && visibleIndex < albums.size())
+            {
+                if (ok) *ok = true;
+                return albums.at(visibleIndex);
+            }
+
+            const int albumIndex = parseOneBased(parts.at(pos), &numericOk);
+
+            if (numericOk && albumAt(albumIndex) && albumAt(albumIndex)->cdTrack)
+            {
+                if (ok) *ok = true;
+                return albumIndex;
+            }
+
+            if (ok) *ok = false;
+            return -1;
+        }
+
+        void listCdAlbums(const QString& filter = QString()) const
+        {
+            const QVector<int> indexes = cdAlbumIndexes(filter);
+
+            if (indexes.isEmpty())
+            {
+                write(QStringLiteral("no cd albums loaded; use cd scan"));
+                return;
+            }
+
+            for (int i = 0; i < indexes.size(); ++i)
+            {
+                const Album& album = library.albums().at(indexes.at(i));
+                write(QStringLiteral("%1. %2 - %3 (%4)").arg(i + 1).arg(album.title, album.displayArtist()).arg(album.trackIds.size()));
+            }
+        }
+
+        void cdTracksCommand(const QStringList& parts) const
+        {
+            bool ok = false;
+            const int albumIndex = parseCdAlbumIndex(parts, 0, &ok);
+
+            if (!ok)
+            {
+                write(QStringLiteral("usage: cd tracks album_number [filter]"));
+                return;
+            }
+
+            const Album& album = *albumAt(albumIndex);
+            const QString needle = parts.mid(1).join(QLatin1Char(' ')).trimmed().toLower();
+            write(QStringLiteral("%1 - %2").arg(album.title, album.displayArtist()));
+
+            for (int i = 0; i < album.trackIds.size(); ++i)
+            {
+                const Track* track = trackAt(album, i);
+
+                if (!track)
+                {
+                    continue;
+                }
+
+                const QString line = trackLine(*track, i);
+
+                if (needle.isEmpty() || line.toLower().contains(needle))
+                {
+                    write(line);
+                }
+            }
+        }
+
+        void cdSelectionCommand(const QStringList& parts, const QString& usage, const std::function<void(const QVector<Track>&)>& action)
+        {
+            bool ok = false;
+            const int albumIndex = parseCdAlbumIndex(parts, 0, &ok);
+
+            if (!ok)
+            {
+                write(usage);
+                return;
+            }
+
+            const Album& album = *albumAt(albumIndex);
+            bool tracksOk = false;
+            const QVector<int> indexes = parseTrackSelection(parts, 1, album.trackIds.size(), &tracksOk);
+
+            if (!tracksOk)
+            {
+                write(QStringLiteral("track selection not found; use numbers, ranges, comma lists, or all"));
+                return;
+            }
+
+            action(collectTracks(album, indexes));
+        }
+
+        void lookupCd()
+        {
+            RapCdRipRequest request{};
+            request.backend = RAP_CD_BACKEND_RCD;
+            RapCdDiscInfo disc{};
+
+            if (!rap_cd_probe_disc(&request, &disc))
+            {
+                write(QStringLiteral("no cd information available"));
+                return;
+            }
+
+            write(QStringLiteral("drive: %1").arg(QString::fromUtf8(disc.drive)));
+            write(QStringLiteral("album: %1").arg(QString::fromUtf8(disc.album_title)));
+            write(QStringLiteral("artist: %1").arg(QString::fromUtf8(disc.album_artist)));
+            write(QStringLiteral("disc id: %1").arg(QString::fromUtf8(disc.disc_id)));
+            write(QStringLiteral("tracks: %1").arg(disc.track_count));
+
+            for (int i = 0; i < disc.track_count; ++i)
+            {
+                const RapCdTrackInfo& track = disc.tracks[i];
+                const int seconds = qMax(0, track.frames / 75);
+                write(QStringLiteral("%1. %2:%3").arg(track.number, 2, 10, QChar('0')).arg(seconds / 60).arg(seconds % 60, 2, 10, QChar('0')));
+            }
+        }
+
+        void ejectCd()
+        {
+#ifdef Q_OS_WIN
+            const bool ok = QProcess::startDetached(QStringLiteral("powershell.exe"), QStringList{ QStringLiteral("-NoProfile"), QStringLiteral("-Command"), QStringLiteral("$d=(New-Object -ComObject WMPlayer.OCX.7).cdromCollection;if($d.Count -gt 0){$d.Item(0).Eject()}") });
+#elif defined(Q_OS_MACOS)
+            const bool ok = QProcess::startDetached(QStringLiteral("drutil"), QStringList{ QStringLiteral("tray"), QStringLiteral("eject") });
+#else
+            const bool ok = QProcess::startDetached(QStringLiteral("eject"), QStringList{});
+#endif
+            write(ok ? QStringLiteral("eject requested") : QStringLiteral("could not eject cd drive"));
+        }
+
+        void cdCommand(QStringList parts)
+        {
+            if (parts.isEmpty())
+            {
+                write(QStringLiteral("cd: scan, albums, tracks, play, queue, lookup, eject"));
+                write(QStringLiteral("album numbers in cd commands use the cd albums list"));
+                return;
+            }
+
+            const QString action = parts.takeFirst().toLower();
+
+            if (commandMatches(action, "scan|fetch|refresh|load"))
+            {
+                fetchCdAudio(parts.join(QLatin1Char(' ')));
+            }
+            else if (commandMatches(action, "albums|album|a|ls"))
+            {
+                listCdAlbums(parts.join(QLatin1Char(' ')));
+            }
+            else if (commandMatches(action, "tracks|track|t"))
+            {
+                cdTracksCommand(parts);
+            }
+            else if (commandMatches(action, "play|p"))
+            {
+                cdSelectionCommand(parts, QStringLiteral("usage: cd play album_number [track_numbers|all]"), [this](const QVector<Track>& tracks) { playTracks(tracks); });
+            }
+            else if (commandMatches(action, "queue|q"))
+            {
+                cdSelectionCommand(parts, QStringLiteral("usage: cd queue album_number [track_numbers|all]"), [this](const QVector<Track>& tracks) { enqueueTracks(tracks); });
+            }
+            else if (commandMatches(action, "lookup|info|toc"))
+            {
+                lookupCd();
+            }
+            else if (commandMatches(action, "eject|open"))
+            {
+                ejectCd();
+            }
+            else
+            {
+                write(QStringLiteral("usage: cd scan|albums|tracks|play|queue|lookup|eject"));
             }
         }
 
@@ -2016,11 +2462,34 @@ namespace
             player.setOutputConfig(settings.outputDeviceName, settings.outputSampleRate, settings.outputChannels);
             player.setQueuePlaybackEnabled(settings.autoplay);
             library.setIncludeIncompleteMetadata(settings.includeIncompleteMetadata);
+            discordPresence.setEnabled(settings.discordRichPresence);
+        }
+
+        void refreshDiscordPresence(bool forceTimestamp)
+        {
+            discordPresence.setEnabled(settings.discordRichPresence);
+
+            if (!settings.discordRichPresence)
+            {
+                discordPresence.clear();
+                return;
+            }
+
+            const Track track = player.currentTrack();
+
+            if (track.path.isEmpty() || player.state() == PlaybackEngine::State::Stopped || player.state() == PlaybackEngine::State::Error)
+            {
+                discordPresence.clear();
+                return;
+            }
+
+            const qint64 duration = track.durationMs > 0 ? track.durationMs : player.durationMs();
+            discordPresence.setPlayback(track, player.state() == PlaybackEngine::State::Playing, duration, player.positionMs(), forceTimestamp);
         }
 
         QString playlistDir() const
         {
-            const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + QStringLiteral("/playlists");
+            const QString dir = PortablePaths::playlistsDir();
             QDir().mkpath(dir);
             return dir;
         }
@@ -2455,9 +2924,9 @@ namespace
             if (k == QStringLiteral("incomplete") || k == QStringLiteral("incompletemetadata")) return QStringLiteral("incomplete metadata: %1").arg(boolText(settings.includeIncompleteMetadata));
             if (k == QStringLiteral("errors") || k == QStringLiteral("playbackerrors")) return QStringLiteral("playback errors: %1").arg(boolText(settings.showPlaybackErrors));
             if (k == QStringLiteral("absolutecovers")) return QStringLiteral("absolute covers: %1").arg(boolText(settings.absoluteCoverCache));
-#if defined(Q_OS_WIN)
             if (k == QStringLiteral("checkupdates") || k == QStringLiteral("updates") || k == QStringLiteral("updatechecker")) return QStringLiteral("check updates: %1").arg(boolText(settings.checkForUpdates));
-#endif
+            if (k == QStringLiteral("lyricsml") || k == QStringLiteral("lyricsyncml") || k == QStringLiteral("mllyrics")) return QStringLiteral("lyric sync ml: %1").arg(boolText(settings.lyricsUseMl));
+            if (k == QStringLiteral("discord") || k == QStringLiteral("discordpresence") || k == QStringLiteral("richpresence")) return QStringLiteral("discord rich presence: %1").arg(boolText(settings.discordRichPresence));
             if (k == QStringLiteral("watchdrives") || k == QStringLiteral("drivewatcher")) return QStringLiteral("drive watcher: %1").arg(boolText(settings.watchMountedVolumes));
             if (k == QStringLiteral("volume")) return QStringLiteral("volume: %1").arg(int(player.volume() * 100.0 + 0.5));
             if (k == QStringLiteral("outputdevice")) return QStringLiteral("output device: %1").arg(settings.outputDeviceName.isEmpty() ? QStringLiteral("default") : settings.outputDeviceName);
@@ -2573,13 +3042,11 @@ namespace
             writeSettingCategory(QStringLiteral("mode"), QStringList{ QStringLiteral("save mode"), QStringLiteral("saved mode") }, needle, &wroteAny);
             writeSettingCategory(QStringLiteral("playback"), QStringList{ QStringLiteral("volume"), QStringLiteral("autoplay"), QStringLiteral("gapless"), QStringLiteral("restore queue"), QStringLiteral("playback errors") }, needle, &wroteAny);
             writeSettingCategory(QStringLiteral("library"), QStringList{ QStringLiteral("scan on start"), QStringLiteral("incomplete metadata"), QStringLiteral("drive watcher"), QStringLiteral("drive poll"), QStringLiteral("rescan debounce") }, needle, &wroteAny);
-            QStringList downloadSettings{ QStringLiteral("download location"), QStringLiteral("absolute covers") };
-#if defined(Q_OS_WIN)
-            downloadSettings << QStringLiteral("check updates");
-#endif
+            writeSettingCategory(QStringLiteral("lyric sync"), QStringList{ QStringLiteral("lyric sync ml") }, needle, &wroteAny);
+            QStringList downloadSettings{ QStringLiteral("download location"), QStringLiteral("absolute covers"), QStringLiteral("check updates") };
             writeSettingCategory(QStringLiteral("downloads"), downloadSettings, needle, &wroteAny);
             writeSettingCategory(QStringLiteral("output"), QStringList{ QStringLiteral("output device"), QStringLiteral("output rate"), QStringLiteral("output channels") }, needle, &wroteAny);
-            writeSettingCategory(QStringLiteral("last.fm"), QStringList{ QStringLiteral("lastfm user"), QStringLiteral("lastfm session") }, needle, &wroteAny);
+            writeSettingCategory(QStringLiteral("integration"), QStringList{ QStringLiteral("lastfm user"), QStringLiteral("lastfm session"), QStringLiteral("discord rich presence") }, needle, &wroteAny);
             writeSettingCategory(QStringLiteral("dsp"), QStringList{ QStringLiteral("dsp"), QStringLiteral("preamp"), QStringLiteral("balance"), QStringLiteral("limiter"), QStringLiteral("mono"), QStringLiteral("soft clip"), QStringLiteral("swap channels"), QStringLiteral("vocal cut"), QStringLiteral("dc block") }, needle, &wroteAny);
 
             if (!wroteAny)
@@ -2598,9 +3065,9 @@ namespace
             else if (k == QStringLiteral("incomplete") || k == QStringLiteral("incompletemetadata")) settings.includeIncompleteMetadata = value;
             else if (k == QStringLiteral("errors") || k == QStringLiteral("playbackerrors")) settings.showPlaybackErrors = value;
             else if (k == QStringLiteral("absolutecovers")) settings.absoluteCoverCache = value;
-#if defined(Q_OS_WIN)
-            else if (k == QStringLiteral("checkupdates") || k == QStringLiteral("updates") || k == QStringLiteral("updatechecker")) settings.checkForUpdates = value;
-#endif
+else if (k == QStringLiteral("checkupdates") || k == QStringLiteral("updates") || k == QStringLiteral("updatechecker")) settings.checkForUpdates = value;
+            else if (k == QStringLiteral("lyricsml") || k == QStringLiteral("lyricsyncml") || k == QStringLiteral("mllyrics")) settings.lyricsUseMl = value;
+            else if (k == QStringLiteral("discord") || k == QStringLiteral("discordpresence") || k == QStringLiteral("richpresence")) settings.discordRichPresence = value;
             else if (k == QStringLiteral("watchdrives") || k == QStringLiteral("drivewatcher")) settings.watchMountedVolumes = value;
             else if (k == QStringLiteral("dsp")) settings.dsp.enabled = value;
             else if (k == QStringLiteral("limiter")) settings.dsp.limiter = value;
@@ -2667,18 +3134,23 @@ namespace
             }
             else if (k == QStringLiteral("drivepoll"))
             {
-                if (!parseIntValue(value, 1, 30000, &ivalue)) return false;
+                if (!parseIntValue(value, 1000, 30000, &ivalue)) return false;
                 settings.drivePollIntervalMs = ivalue;
             }
             else if (k == QStringLiteral("rescandebounce"))
             {
-                if (!parseIntValue(value, 1, 30000, &ivalue)) return false;
+                if (!parseIntValue(value, 250, 30000, &ivalue)) return false;
                 settings.rescanDebounceMs = ivalue;
             }
             else if (k == QStringLiteral("downloads") || k == QStringLiteral("downloadlocation")) settings.downloadLocation = value;
             else if (k == QStringLiteral("outputdevice")) settings.outputDeviceName = value == QStringLiteral("default") ? QString() : value;
             else if (k == QStringLiteral("lastfmuser")) settings.lastfmUsername = value;
             else if (k == QStringLiteral("lastfmsession")) settings.lastfmSessionKey = value;
+            else if (k == QStringLiteral("discord") || k == QStringLiteral("discordpresence") || k == QStringLiteral("richpresence"))
+            {
+                if (!parseBoolValue(value, &b)) return false;
+                settings.discordRichPresence = b;
+            }
             else if (k == QStringLiteral("preamp"))
             {
                 if (!parseDoubleValue(value, -24.0, 24.0, &dvalue)) return false;
@@ -2719,6 +3191,8 @@ namespace
             else if (k == QStringLiteral("incomplete") || k == QStringLiteral("incompletemetadata")) current = settings.includeIncompleteMetadata;
             else if (k == QStringLiteral("errors") || k == QStringLiteral("playbackerrors")) current = settings.showPlaybackErrors;
             else if (k == QStringLiteral("absolutecovers")) current = settings.absoluteCoverCache;
+            else if (k == QStringLiteral("lyricsml") || k == QStringLiteral("lyricsyncml") || k == QStringLiteral("mllyrics")) current = settings.lyricsUseMl;
+            else if (k == QStringLiteral("discord") || k == QStringLiteral("discordpresence") || k == QStringLiteral("richpresence")) current = settings.discordRichPresence;
             else if (k == QStringLiteral("watchdrives") || k == QStringLiteral("drivewatcher")) current = settings.watchMountedVolumes;
             else if (k == QStringLiteral("dsp")) current = settings.dsp.enabled;
             else if (k == QStringLiteral("limiter")) current = settings.dsp.limiter;
@@ -2902,8 +3376,9 @@ namespace
                 write(QStringLiteral("folders                       list/add/remove library folders"));
                 write(QStringLiteral("settings                      list/get/set/toggle settings"));
                 write(QStringLiteral("absolute                      fetch/list/play/queue/download absolute audio"));
-                write(QStringLiteral("update                        check/install/skip/toggle newer windows releases"));
-                write(QStringLiteral("release notes                 list all github release notes chronologically"));
+                write(QStringLiteral("cd                            scan/list/play/queue audio cd tracks"));
+                write(QStringLiteral("update                        check/install/skip/toggle newer releases"));
+                write(QStringLiteral("release notes                 list all github release notes newest first"));
                 write(QStringLiteral("mode                          show or change save mode/gui"));
                 write(QStringLiteral("scan                          rescan library"));
                 write(QStringLiteral("gui                           restart normal gui"));
@@ -2916,6 +3391,10 @@ namespace
                 {
                     fetchAbsoluteAudio();
                 }
+                else if (!parts.isEmpty() && commandMatches(parts.first().toLower(), "cd|disc|cdda"))
+                {
+                    fetchCdAudio(parts.mid(1).join(QLatin1Char(' ')));
+                }
                 else
                 {
                     scan();
@@ -2924,6 +3403,10 @@ namespace
             else if (commandMatches(command, "absolute|abs|ai"))
             {
                 absoluteCommand(parts);
+            }
+            else if (commandMatches(command, "cd|disc|cdda"))
+            {
+                cdCommand(parts);
             }
             else if (commandMatches(command, "update|updates|version|newer"))
             {
@@ -3072,6 +3555,10 @@ namespace
             {
                 status();
             }
+            else if (commandMatches(command, "secret"))
+            {
+                secretCommand();
+            }
             else if (commandMatches(command, "gui"))
             {
                 modeCommand(QStringList{ QStringLiteral("gui") });
@@ -3100,7 +3587,21 @@ int main(int argc, char** argv)
     QCoreApplication::setOrganizationDomain(QStringLiteral("github.com/rshc/r-audio-player"));
     app.setWindowIcon(QIcon(QStringLiteral(":/icons/app.png")));
 
-    const QString lockDir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+    QSettings legacySettings;
+    PortablePaths::configureSettings();
+    QSettings portableSettings;
+
+    if (portableSettings.allKeys().isEmpty())
+    {
+        for (const QString& key : legacySettings.allKeys())
+        {
+            portableSettings.setValue(key, legacySettings.value(key));
+        }
+
+        portableSettings.sync();
+    }
+
+    const QString lockDir = PortablePaths::lockDir();
     QDir().mkpath(lockDir);
     QLockFile lock(QDir(lockDir).filePath(QStringLiteral("instance.lock")));
 #ifdef _WIN32
@@ -3128,11 +3629,21 @@ int main(int argc, char** argv)
         const int result = app.exec();
         settings.load();
         const bool restartGuiMode = qApp->property("restartGuiMode").toBool();
+        const bool restartMutilatedGuiMode = qApp->property("restartMutilatedGuiMode").toBool();
+        const bool restartApp = qApp->property("restartAppRequested").toBool();
         lock.unlock();
 
-        if (restartGuiMode)
+        if (restartMutilatedGuiMode)
+        {
+            QProcess::startDetached(QCoreApplication::applicationFilePath(), QStringList{ QStringLiteral("--gui-mode"), QStringLiteral("--secret-gui") });
+        }
+        else if (restartGuiMode)
         {
             QProcess::startDetached(QCoreApplication::applicationFilePath(), QStringList{ QStringLiteral("--gui-mode") });
+        }
+        else if (restartApp)
+        {
+            QProcess::startDetached(QCoreApplication::applicationFilePath(), QStringList{});
         }
 
         return result;
@@ -3163,13 +3674,21 @@ int main(int argc, char** argv)
 
     window.show();
     const int result = app.exec();
-    settings.save();
+    if (!qApp->property("settingsResetRequested").toBool())
+    {
+        settings.save();
+    }
     const bool restartLowEndMode = qApp->property("restartLowEndMode").toBool();
+    const bool restartApp = qApp->property("restartAppRequested").toBool();
     lock.unlock();
 
     if (restartLowEndMode)
     {
         QProcess::startDetached(QCoreApplication::applicationFilePath(), QStringList{ QStringLiteral("--low-end-mode") });
+    }
+    else if (restartApp)
+    {
+        QProcess::startDetached(QCoreApplication::applicationFilePath(), QStringList{});
     }
 
     return result;

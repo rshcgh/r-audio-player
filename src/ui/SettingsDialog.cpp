@@ -1,4 +1,5 @@
 #include "ui/SettingsDialog.h"
+#include "app/PortablePaths.h"
 
 #include <QAbstractButton>
 #include <QAbstractItemView>
@@ -13,6 +14,7 @@
 #include <QDir>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QFileDevice>
 #include <QFormLayout>
 #include <QFrame>
 #include <QFont>
@@ -30,6 +32,7 @@
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QPushButton>
+#include <QProcess>
 #include <QScreen>
 #include <QScrollArea>
 #include <QSettings>
@@ -39,6 +42,7 @@
 #include <QStandardPaths>
 #include <QTextBrowser>
 #include <QTextEdit>
+#include <QTextStream>
 #include <QUrlQuery>
 #include <QVBoxLayout>
 
@@ -46,11 +50,109 @@
 
 #include "app/ReleaseNotes.h"
 #include "app/Skin.h"
+#include "audio/LyricsSync.h"
 
 namespace
 {
     constexpr const char* lastfmKey = "73141291e72e8cd841e0fbe8937b5b85";
     constexpr const char* lastfmSecret = "4859b947234fcddff386febc1f73b579";
+
+    QString portableChildPath(const QString& name)
+    {
+        return QDir(PortablePaths::rootDir()).filePath(name);
+    }
+
+    QString powerShellLiteral(QString value)
+    {
+        value.replace(QLatin1Char('\''), QStringLiteral("''"));
+        return QStringLiteral("'%1'").arg(value);
+    }
+
+    QString shellLiteral(QString value)
+    {
+        value.replace(QLatin1Char('\''), QStringLiteral("'\\''"));
+        return QStringLiteral("'%1'").arg(value);
+    }
+
+    bool removePortablePath(const QString& path)
+    {
+        const QFileInfo info(path);
+
+        if (!info.exists())
+        {
+            return false;
+        }
+
+        if (info.isDir())
+        {
+            return QDir(path).removeRecursively();
+        }
+
+        return QFile::remove(path);
+    }
+
+    bool schedulePortablePathDeletion(const QStringList& paths, bool restartApp = false)
+    {
+        const QString root = PortablePaths::rootDir();
+        const QString exe = QCoreApplication::applicationFilePath();
+        const qint64 pid = QCoreApplication::applicationPid();
+#ifdef Q_OS_WIN
+        const QString scriptPath = QDir(root).filePath(QStringLiteral("delete-app-data.ps1"));
+        QFile script(scriptPath);
+
+        if (!script.open(QIODevice::WriteOnly | QIODevice::Text))
+        {
+            return false;
+        }
+
+        QTextStream out(&script);
+        out << QStringLiteral("$ErrorActionPreference='SilentlyContinue'\n");
+        out << QStringLiteral("Wait-Process -Id %1\n").arg(pid);
+        out << QStringLiteral("Start-Sleep -Milliseconds 250\n");
+
+        for (const QString& path : paths)
+        {
+            out << QStringLiteral("Remove-Item -LiteralPath %1 -Recurse -Force\n").arg(powerShellLiteral(QDir::toNativeSeparators(path)));
+        }
+
+        if (restartApp)
+        {
+            out << QStringLiteral("Start-Process -FilePath %1\n").arg(powerShellLiteral(QDir::toNativeSeparators(exe)));
+        }
+
+        out << QStringLiteral("Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force\n");
+        script.close();
+        return QProcess::startDetached(QStringLiteral("powershell.exe"), QStringList{ QStringLiteral("-NoProfile"), QStringLiteral("-ExecutionPolicy"), QStringLiteral("Bypass"), QStringLiteral("-WindowStyle"), QStringLiteral("Hidden"), QStringLiteral("-File"), scriptPath });
+#else
+        const QString scriptPath = QDir(root).filePath(QStringLiteral("delete-app-data.sh"));
+        QFile script(scriptPath);
+
+        if (!script.open(QIODevice::WriteOnly | QIODevice::Text))
+        {
+            return false;
+        }
+
+        QTextStream out(&script);
+        out << QStringLiteral("#!/bin/sh\n");
+        out << QStringLiteral("while kill -0 %1 2>/dev/null; do sleep 0.25; done\n").arg(pid);
+        out << QStringLiteral("sleep 0.25\n");
+
+        for (const QString& path : paths)
+        {
+            out << QStringLiteral("rm -rf -- %1\n").arg(shellLiteral(path));
+        }
+
+        if (restartApp)
+        {
+            out << QStringLiteral("nohup %1 >/dev/null 2>&1 &\n").arg(shellLiteral(exe));
+        }
+
+        out << QStringLiteral("rm -f -- \"$0\"\n");
+        script.close();
+        QFile::setPermissions(scriptPath, QFile::permissions(scriptPath) | QFileDevice::ExeOwner | QFileDevice::ExeGroup | QFileDevice::ExeOther);
+        return QProcess::startDetached(QStringLiteral("/bin/sh"), QStringList{ scriptPath });
+#endif
+    }
 
     QLabel* heading(const QString& text, QWidget* parent)
     {
@@ -529,7 +631,7 @@ SettingsDialog::SettingsDialog(const AppSettings& settings, QWidget* parent) : Q
         QStringLiteral("appearance"),
         QStringLiteral("playback"),
         QStringLiteral("dsp ↗"),
-        QStringLiteral("last.fm"),
+        QStringLiteral("integration"),
         QStringLiteral("skin creator ↗"),
         QStringLiteral("downloads"),
         QStringLiteral("advanced"),
@@ -542,7 +644,7 @@ SettingsDialog::SettingsDialog(const AppSettings& settings, QWidget* parent) : Q
     pages->addWidget(appearancePage());
     pages->addWidget(playbackPage());
     pages->addWidget(dspPage());
-    pages->addWidget(lastfmPage());
+    pages->addWidget(integrationPage());
     pages->addWidget(new QWidget(this));
     pages->addWidget(downloadsPage());
     pages->addWidget(advancedPage());
@@ -617,9 +719,11 @@ QWidget* SettingsDialog::libraryPage()
     showTrackNumbers = new QCheckBox(QStringLiteral("show track numbers"), page);
     showTrackArtists = new QCheckBox(QStringLiteral("show track artists"), page);
     scanOnStart = new QCheckBox(QStringLiteral("scan on start"), page);
+    extendedSearch = new QCheckBox(QStringLiteral("extended search"), page);
     showTrackNumbers->setChecked(base.showTrackNumbers);
     showTrackArtists->setChecked(base.showTrackArtists);
     scanOnStart->setChecked(base.scanOnStart);
+    extendedSearch->setChecked(base.extendedSearch);
 
     fitListHeight(folders, 170);
     layout->addLayout(buttons);
@@ -627,6 +731,7 @@ QWidget* SettingsDialog::libraryPage()
     layout->addWidget(checkboxRow(showTrackNumbers, QStringLiteral("show track numbers"), page));
     layout->addWidget(checkboxRow(showTrackArtists, QStringLiteral("show track artists"), page));
     layout->addWidget(checkboxRow(scanOnStart, QStringLiteral("scan on start"), page));
+    layout->addWidget(checkboxRow(extendedSearch, QStringLiteral("extended search"), page));
     layout->addStretch(1);
     QObject::connect(add, &QPushButton::clicked, this, &SettingsDialog::addFolder);
     QObject::connect(remove, &QPushButton::clicked, this, &SettingsDialog::removeFolder);
@@ -718,6 +823,7 @@ QWidget* SettingsDialog::playbackPage()
     autoplay = new QCheckBox(QStringLiteral("autoplay"), page);
     useGaplessQueue = new QCheckBox(QStringLiteral("preload queued track for gapless transitions"), page);
     restoreQueue = new QCheckBox(QStringLiteral("restore queue between sessions"), page);
+    preferPauseOverPlay = new QCheckBox(QStringLiteral("prefer pause over play when possible"), page);
     outputDevice = new QComboBox(page);
     outputDevice->setObjectName(QStringLiteral("outputDevice"));
     outputDevice->setProperty("heavyBlur", true);
@@ -739,9 +845,11 @@ QWidget* SettingsDialog::playbackPage()
     autoplay->setChecked(base.autoplay);
     useGaplessQueue->setChecked(base.useGaplessQueue);
     restoreQueue->setChecked(base.restoreQueue);
+    preferPauseOverPlay->setChecked(base.preferPauseOverPlay);
     layout->addWidget(checkboxRow(autoplay, QStringLiteral("autoplay"), page));
     layout->addWidget(checkboxRow(useGaplessQueue, QStringLiteral("preload queued track for gapless transitions"), page));
     layout->addWidget(checkboxRow(restoreQueue, QStringLiteral("restore queue between sessions"), page));
+    layout->addWidget(checkboxRow(preferPauseOverPlay, QStringLiteral("prefer pause over play when possible"), page));
     auto* outputForm = new QFormLayout;
     outputForm->addRow(QStringLiteral("output device"), outputDevice);
     outputForm->addRow(QStringLiteral("sample rate"), outputSampleRate);
@@ -763,7 +871,7 @@ QWidget* SettingsDialog::dspPage()
     return page;
 }
 
-QWidget* SettingsDialog::lastfmPage()
+QWidget* SettingsDialog::integrationPage()
 {
     auto* page = new QWidget(this);
     page->setObjectName(QStringLiteral("settingsPage"));
@@ -776,9 +884,11 @@ QWidget* SettingsDialog::lastfmPage()
     lastfmStatus = new QLabel(page);
     lastfmStatus->setProperty("formSignifier", true);
     lastfmStatus->setText(base.lastfmSessionKey.isEmpty() ? QStringLiteral("logged out") : QStringLiteral("logged in"));
-    auto* lastfmLoginHint = new QLabel(QStringLiteral("you can log in with your password; fetching a session key, or provide it directly"), page);
-    lastfmLoginHint->setWordWrap(true);
-    lastfmLoginHint->setProperty("formSignifier", true);
+    auto* integrationHint = new QLabel(QStringLiteral("you can log in to last.fm with your password to fetch a session key, or provide it directly"), page);
+    integrationHint->setWordWrap(true);
+    integrationHint->setProperty("formSignifier", true);
+    discordRichPresence = new QCheckBox(QStringLiteral("enable discord rich presence"), page);
+    discordRichPresence->setChecked(base.discordRichPresence);
     auto* login = new QPushButton(QStringLiteral("log in"), page);
     auto* logout = new QPushButton(QStringLiteral("log out"), page);
     auto* row = new QWidget(page);
@@ -793,7 +903,8 @@ QWidget* SettingsDialog::lastfmPage()
     layout->addRow(QStringLiteral("session key"), lastfmSessionKey);
     layout->addRow(QString(), row);
     layout->addRow(QStringLiteral("status"), lastfmStatus);
-    layout->addRow(QString(), lastfmLoginHint);
+    layout->addRow(QString(), integrationHint);
+    layout->addRow(QStringLiteral("discord"), checkboxRow(discordRichPresence, QStringLiteral("enable discord rich presence"), page));
     QObject::connect(login, &QPushButton::clicked, this, &SettingsDialog::lastfmLogin);
     QObject::connect(logout, &QPushButton::clicked, this, &SettingsDialog::lastfmLogout);
     markFormSignifiers(layout);
@@ -895,11 +1006,9 @@ QWidget* SettingsDialog::downloadsPage()
     note->setWordWrap(true);
     note->setProperty("formSignifier", true);
     layout->addRow(QString(), note);
-#if defined(Q_OS_WIN)
     checkForUpdates = new QCheckBox(page);
     checkForUpdates->setChecked(base.checkForUpdates);
     layout->addRow(QString(), checkboxRow(checkForUpdates, QStringLiteral("check for newer versions"), page));
-#endif
     QObject::connect(browse, &QPushButton::clicked, this, &SettingsDialog::chooseDownloadLocation);
     QObject::connect(clear, &QPushButton::clicked, this, [this] { downloadLocation->clear(); });
     markFormSignifiers(layout);
@@ -961,6 +1070,7 @@ QWidget* SettingsDialog::advancedPage()
     showPlaybackErrors = new QCheckBox(QStringLiteral("show playback errors"), page);
     includeIncompleteMetadata = new QCheckBox(QStringLiteral("include tracks with insufficient metadata"), page);
     absoluteCoverCache = new QCheckBox(QStringLiteral("cache absolute incomprehension covers"), page);
+    lyricsUseMl = new QCheckBox(QStringLiteral("use ml instead of heuristic"), page);
     visualizerRefresh = new QSpinBox(page);
     visualizerRefresh->setButtonSymbols(QAbstractSpinBox::NoButtons);
     visualizerSlope = new QDoubleSpinBox(page);
@@ -989,6 +1099,7 @@ QWidget* SettingsDialog::advancedPage()
     showPlaybackErrors->setChecked(base.showPlaybackErrors);
     includeIncompleteMetadata->setChecked(base.includeIncompleteMetadata);
     absoluteCoverCache->setChecked(base.absoluteCoverCache);
+    lyricsUseMl->setChecked(base.lyricsUseMl);
     visualizerRefresh->setValue(base.visualizerRefreshMs);
     visualizerSlope->setValue(base.visualizerSlopeDbPerOctave);
     drivePollInterval->setValue(base.drivePollIntervalMs);
@@ -1018,49 +1129,61 @@ QWidget* SettingsDialog::advancedPage()
 
     auto* cleanup = new QPushButton(QStringLiteral("delete safe app data"), page);
     QObject::connect(cleanup, &QPushButton::clicked, this, [this] {
-        const QString appData = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
-        const QString exeCache = QCoreApplication::applicationDirPath() + QStringLiteral("/cache");
-
-        if (appData.isEmpty())
-        {
-            QMessageBox::information(this, QStringLiteral("app data"), QStringLiteral("no app data folder was found"));
-            return;
-        }
-
-        if (QMessageBox::question(this, QStringLiteral("app data"), QStringLiteral("delete safe generated app data from the default app data folder")) != QMessageBox::Yes)
+        if (QMessageBox::question(this, QStringLiteral("app data"), QStringLiteral("delete safe generated app data from the executable folder")) != QMessageBox::Yes)
         {
             return;
         }
 
+        const QString cachePath = portableChildPath(QStringLiteral("cache"));
+        const bool cacheExists = QFileInfo::exists(cachePath);
         QStringList removed;
-        QFile::remove(QDir(appData).filePath(QStringLiteral("instance.lock")));
-        const QStringList dirs = {
-            QStringLiteral("cache"),
-            QStringLiteral("covers"),
-            QStringLiteral("metadata"),
-            QStringLiteral("temp"),
-            QStringLiteral("tmp"),
-            QStringLiteral("logs")
-        };
 
-        for (const QString& name : dirs)
+        if (removePortablePath(cachePath))
         {
-            QDir dir(QDir(appData).filePath(name));
-
-            if (dir.exists() && dir.removeRecursively())
-            {
-                removed << name;
-            }
+            removed << QStringLiteral("cache");
         }
 
-        QDir cacheDir(exeCache);
-
-        if (cacheDir.exists() && cacheDir.removeRecursively())
+        if (!removed.isEmpty())
         {
-            removed << QStringLiteral("portable cache");
+            QMessageBox::information(this, QStringLiteral("app data"), QStringLiteral("deleted: %1").arg(removed.join(QStringLiteral(", "))));
+        }
+        else if (cacheExists && schedulePortablePathDeletion(QStringList{ cachePath }))
+        {
+            QMessageBox::information(this, QStringLiteral("app data"), QStringLiteral("cache is in use and will be deleted after the app closes"));
+        }
+        else
+        {
+            QMessageBox::information(this, QStringLiteral("app data"), cacheExists ? QStringLiteral("could not delete safe app data") : QStringLiteral("nothing safe to delete was found"));
+        }
+    });
+
+    auto* deleteLyricsCache = new QPushButton(QStringLiteral("delete cached lyrics"), page);
+    QObject::connect(deleteLyricsCache, &QPushButton::clicked, this, [this] {
+        if (QMessageBox::question(this, QStringLiteral("lyric cache"), QStringLiteral("delete all cached lyrics")) != QMessageBox::Yes)
+        {
+            return;
         }
 
-        QMessageBox::information(this, QStringLiteral("app data"), removed.isEmpty() ? QStringLiteral("nothing safe to delete was found") : QStringLiteral("deleted: %1").arg(removed.join(QStringLiteral(", "))));
+        const int removed = LyricsSync::deleteAllCachedLyrics();
+        QMessageBox::information(this, QStringLiteral("lyric cache"), removed == 1 ? QStringLiteral("deleted 1 cached lyric file") : QStringLiteral("deleted %1 cached lyric files").arg(removed));
+    });
+
+    auto* resetSettings = new QPushButton(QStringLiteral("reset settings"), page);
+    QObject::connect(resetSettings, &QPushButton::clicked, this, [this] {
+        if (QMessageBox::question(this, QStringLiteral("settings"), QStringLiteral("reset all settings and restart the app")) != QMessageBox::Yes)
+        {
+            return;
+        }
+
+        QSettings settings;
+        settings.clear();
+        settings.sync();
+        AppSettings defaults;
+        defaults.save();
+        qApp->setProperty("settingsResetRequested", true);
+        qApp->setProperty("restartAppRequested", true);
+        QMessageBox::information(this, QStringLiteral("settings"), QStringLiteral("settings were reset, restarting now"));
+        QApplication::quit();
     });
 
     auto* deleteAll = new QPushButton(QStringLiteral("delete all app data"), page);
@@ -1071,10 +1194,7 @@ QWidget* SettingsDialog::advancedPage()
         Q_EMIT lowEndRestartRequested(lowEndSaveMode->isChecked());
     });
     QObject::connect(deleteAll, &QPushButton::clicked, this, [this] {
-        const QString appData = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
-        const QString exeCache = QCoreApplication::applicationDirPath() + QStringLiteral("/cache");
-
-        if (QMessageBox::question(this, QStringLiteral("app data"), QStringLiteral("delete all app data, reset settings, and close the app")) != QMessageBox::Yes)
+        if (QMessageBox::question(this, QStringLiteral("app data"), QStringLiteral("delete all app data in the executable folder, reset settings, and restart the app")) != QMessageBox::Yes)
         {
             return;
         }
@@ -1082,40 +1202,30 @@ QWidget* SettingsDialog::advancedPage()
         QSettings settings;
         settings.clear();
         settings.sync();
+        qApp->setProperty("settingsResetRequested", true);
 
-        if (!appData.isEmpty())
+        const QStringList paths = { portableChildPath(QStringLiteral("cache")), portableChildPath(QStringLiteral("data")), portableChildPath(QStringLiteral("config")) };
+
+        if (!schedulePortablePathDeletion(paths, true))
         {
-            QDir dir(appData);
-
-            if (dir.exists())
+            for (const QString& path : paths)
             {
-                const QFileInfoList entries = dir.entryInfoList(QDir::NoDotAndDotDot | QDir::AllEntries | QDir::Hidden | QDir::System);
-
-                for (const QFileInfo& entry : entries)
-                {
-                    if (entry.isDir())
-                    {
-                        QDir(entry.absoluteFilePath()).removeRecursively();
-                    }
-                    else
-                    {
-                        QFile::remove(entry.absoluteFilePath());
-                    }
-                }
+                removePortablePath(path);
             }
+
+            qApp->setProperty("restartAppRequested", true);
         }
 
-        QDir exeCacheDir(exeCache);
-
-        if (exeCacheDir.exists())
-        {
-            exeCacheDir.removeRecursively();
-        }
-
-        QMessageBox::information(this, QStringLiteral("app data"), QStringLiteral("app data was reset, closing now"));
+        QMessageBox::information(this, QStringLiteral("app data"), QStringLiteral("app data will be deleted as the app closes, then the app will restart"));
         QApplication::quit();
     });
 
+    auto* lyricSyncButtons = new QWidget(page);
+    auto* lyricSyncButtonsLayout = new QVBoxLayout(lyricSyncButtons);
+    lyricSyncButtonsLayout->setContentsMargins(0, 0, 0, 0);
+    lyricSyncButtonsLayout->setSpacing(4);
+    lyricSyncButtonsLayout->addWidget(checkboxRow(lyricsUseMl, QStringLiteral("use ml instead of heuristic"), lyricSyncButtons));
+    layout->addRow(QStringLiteral("lyric sync"), lyricSyncButtons);
     layout->addRow(QStringLiteral("drive watcher"), checkboxRow(watchMountedVolumes, QStringLiteral("watch mounted library drives"), page));
     layout->addRow(QStringLiteral("incomplete metadata"), checkboxRow(includeIncompleteMetadata, QStringLiteral("include tracks with insufficient metadata"), page));
     layout->addRow(QStringLiteral("playback errors"), checkboxRow(showPlaybackErrors, QStringLiteral("show playback errors"), page));
@@ -1125,6 +1235,20 @@ QWidget* SettingsDialog::advancedPage()
     layout->addRow(QStringLiteral("visualizer weighting"), visualizerWeighting);
     layout->addRow(QStringLiteral("drive poll interval"), drivePollInterval);
     layout->addRow(QStringLiteral("rescan debounce"), rescanDebounce);
+    auto* settingsButtons = new QWidget(page);
+    auto* settingsButtonsLayout = new QHBoxLayout(settingsButtons);
+    settingsButtonsLayout->setContentsMargins(0, 0, 0, 0);
+    settingsButtonsLayout->setSpacing(6);
+    settingsButtonsLayout->addWidget(resetSettings);
+    settingsButtonsLayout->addStretch(1);
+
+    auto* lyricCacheButtons = new QWidget(page);
+    auto* lyricCacheButtonsLayout = new QHBoxLayout(lyricCacheButtons);
+    lyricCacheButtonsLayout->setContentsMargins(0, 0, 0, 0);
+    lyricCacheButtonsLayout->setSpacing(6);
+    lyricCacheButtonsLayout->addWidget(deleteLyricsCache);
+    lyricCacheButtonsLayout->addStretch(1);
+
     auto* appDataButtons = new QWidget(page);
     auto* appDataButtonsLayout = new QHBoxLayout(appDataButtons);
     appDataButtonsLayout->setContentsMargins(0, 0, 0, 0);
@@ -1134,6 +1258,8 @@ QWidget* SettingsDialog::advancedPage()
     appDataButtonsLayout->addStretch(1);
 
     layout->addRow(QStringLiteral("skin locations"), skinLocationsBox);
+    layout->addRow(QStringLiteral("settings"), settingsButtons);
+    layout->addRow(QStringLiteral("lyric cache"), lyricCacheButtons);
     auto* lowEndRow = new QWidget(page);
     auto* lowEndRowLayout = new QHBoxLayout(lowEndRow);
     lowEndRowLayout->setContentsMargins(0, 0, 0, 0);
@@ -1176,16 +1302,20 @@ AppSettings SettingsDialog::selectedSettings() const
     result.outputSampleRate = outputSampleRate->value();
     result.outputChannels = outputChannels->value();
     result.restoreQueue = restoreQueue->isChecked();
+    result.preferPauseOverPlay = preferPauseOverPlay ? preferPauseOverPlay->isChecked() : result.preferPauseOverPlay;
     result.scanOnStart = scanOnStart->isChecked();
+    result.extendedSearch = extendedSearch->isChecked();
     result.showTrackNumbers = showTrackNumbers->isChecked();
     result.showTrackArtists = showTrackArtists->isChecked();
     result.watchMountedVolumes = watchMountedVolumes->isChecked();
     result.showPlaybackErrors = showPlaybackErrors->isChecked();
     result.includeIncompleteMetadata = includeIncompleteMetadata->isChecked();
     result.absoluteCoverCache = absoluteCoverCache->isChecked();
+    result.lyricsUseMl = lyricsUseMl ? lyricsUseMl->isChecked() : result.lyricsUseMl;
     result.lowEndSaveMode = lowEndSaveMode ? lowEndSaveMode->isChecked() : result.lowEndSaveMode;
     result.downloadLocation = downloadLocation ? downloadLocation->text().trimmed() : QString();
     result.checkForUpdates = checkForUpdates ? checkForUpdates->isChecked() : result.checkForUpdates;
+    result.discordRichPresence = discordRichPresence ? discordRichPresence->isChecked() : result.discordRichPresence;
     result.visualizerRefreshMs = visualizerRefresh->value();
     result.visualizerSlopeDbPerOctave = visualizerSlope->value();
     result.visualizerWeighting = visualizerWeighting->currentText();

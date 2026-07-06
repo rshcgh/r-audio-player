@@ -1,4 +1,5 @@
 #include "app/Skin.h"
+#include "app/PortablePaths.h"
 
 #include <QApplication>
 #include <QColor>
@@ -10,7 +11,6 @@
 #include <QJsonObject>
 #include <QRegularExpression>
 #include <QSet>
-#include <QStandardPaths>
 #include <QSettings>
 
 namespace
@@ -87,7 +87,7 @@ QStringList SkinManager::skinDirs()
 
 QString SkinManager::writableSkinDir()
 {
-    return QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + QStringLiteral("/skins");
+    return PortablePaths::customSkinsDir();
 }
 
 QStringList SkinManager::availableSkins()
@@ -287,7 +287,18 @@ QWidget {
 QDialog, QMainWindow, QWidget#root {
     background: @window@;
 }
-QListWidget#albums, QTreeWidget#tracks, QTreeWidget#queue, QTreeWidget#playlistTracks, QTreeWidget#history, QTreeWidget#vibe, QWidget#card, QFrame#card, QGroupBox {
+QDialog#ripCdDialog, QDialog#ripCdDialog QWidget#ripCdBody, QDialog#ripCdDialog QWidget#ripCdSection, QDialog#ripCdDialog QScrollArea#ripCdScroll, QDialog#ripCdDialog QScrollArea#ripCdScroll > QWidget > QWidget {
+    background: @window@;
+    color: @text@;
+}
+QDialog#ripCdDialog QLineEdit, QDialog#ripCdDialog QTextEdit, QDialog#ripCdDialog QPlainTextEdit, QDialog#ripCdDialog QComboBox, QDialog#ripCdDialog QCheckBox {
+    background: @control@;
+    color: @text@;
+    border: 1px solid @border@;
+    border-radius: @radius@px;
+    padding: @spacing@px;
+}
+QListWidget#albums, QTreeWidget#tracks, QTreeWidget#queue, QTreeWidget#playlistTracks, QTreeWidget#history, QTreeWidget#miscSuggestions, QWidget#card, QFrame#card, QGroupBox {
     background: @panel@;
     border: 1px solid @border@;
     border-radius: @radius@px;
@@ -317,7 +328,7 @@ QScrollArea#updateReleaseNotesScroll {
     background: transparent;
     border: 0px;
 }
-QWidget#toolPage, QWidget#settingsPage, QStackedWidget#settingsPages, QWidget#checkboxRow {
+QWidget#toolPage, QWidget#settingsPage, QStackedWidget#settingsPages, QWidget#checkboxRow, QWidget#toolSubPanel, QWidget#toolSubPanelButtons, QScrollArea#miscToolsScroll {
     background: transparent;
     border: 0px;
     padding: 0px;
@@ -341,6 +352,13 @@ QLabel#muted, QLabel[muted="true"] {
 }
 QLabel[readable="true"], QCheckBox[readable="true"] {
     @readableRule@
+}
+QPlainTextEdit[readable="true"], QTextEdit[readable="true"] {
+    background: @control@;
+    color: @text@;
+    border: 1px solid @border@;
+    border-radius: @radius@px;
+    padding: @wideSpacing@px;
 }
 QLabel[formSignifier="true"], QLabel[dspText="true"] {
     @formSignifierRule@
@@ -370,7 +388,7 @@ QSpinBox::up-button, QSpinBox::down-button, QDoubleSpinBox::up-button, QDoubleSp
     height: 0px;
     border: 0px;
 }
-QListWidget#albums, QTreeWidget#tracks, QTreeWidget#queue, QTreeWidget#playlistTracks, QTreeWidget#history, QTreeWidget#vibe {
+QListWidget#albums, QTreeWidget#tracks, QTreeWidget#queue, QTreeWidget#playlistTracks, QTreeWidget#history, QTreeWidget#miscSuggestions {
     background: @panel@;
 }
 QListWidget#settingsCategories, QListWidget#foldersList, QListWidget#skinLocationsList {
@@ -420,10 +438,20 @@ QHeaderView::section {
 QTreeWidget#tracks QHeaderView::section {
     background: transparent;
     color: @text@;
+    padding-left: @spacing@px;
+    padding-right: @spacing@px;
+}
+QTreeWidget#tracks::item, QTreeWidget#queue::item, QTreeWidget#playlistTracks::item, QTreeWidget#history::item {
+    padding-left: @spacing@px;
+    padding-right: @spacing@px;
 }
 QListWidget::item, QTreeWidget::item {
     padding: @spacing@px;
     border-radius: @radius@px;
+}
+QListWidget#albums[absoluteMode="true"]::item {
+    padding: 0px;
+    margin: 0px;
 }
 QListWidget::item:selected, QTreeWidget::item:selected, QListWidget::item:selected:!active, QTreeWidget::item:selected:!active {
     background: @selection@;
@@ -445,6 +473,17 @@ QPushButton:hover, QPushButton:pressed, QPushButton:checked {
 }
 QPushButton#absoluteDownloadButton, QPushButton#downloadAlbumButton {
     padding: @spacing@px;
+}
+QPushButton#miscToolButton {
+    background: @control@;
+    color: @text@;
+    border: 1px solid @border@;
+    border-radius: @radius@px;
+    padding: @spacing@px @wideSpacing@px;
+}
+QPushButton#miscToolButton:hover, QPushButton#miscToolButton:pressed {
+    background: @selection@;
+    color: @text@;
 }
 QTabWidget::pane {
     top: 0px;
@@ -481,8 +520,18 @@ QTabBar::tab:selected, QTabBar::tab:hover {
 QTabWidget#toolsTabs QTabBar::tab, QTabWidget#toolsTabs QTabBar::tab:selected {
     background: @control@;
 }
-QTabWidget#toolsTabs QTabBar::tab:hover {
+QTabWidget#toolsTabs QTabBar::tab:hover, QTabWidget#miscTabs QTabBar::tab:hover {
     background: @panelAlt@;
+}
+QTabWidget#miscTabs::pane {
+    background: transparent;
+    border: 0px;
+    margin-top: @spacing@px;
+    padding: 0px;
+}
+QTabWidget#miscTabs QTabBar::tab, QTabWidget#miscTabs QTabBar::tab:selected {
+    background: @control@;
+    color: @text@;
 }
 QSlider {
     @sliderRule@

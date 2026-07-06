@@ -4,8 +4,8 @@ IDI_ICON1 ICON "@CMAKE_CURRENT_SOURCE_DIR@/resources/icons/app.ico"
 IDI_SMALL ICON "@CMAKE_CURRENT_SOURCE_DIR@/resources/icons/small.ico"
 
 1 VERSIONINFO
-FILEVERSION 2,1,0,0
-PRODUCTVERSION 2,1,0,0
+FILEVERSION 2,2,0,0
+PRODUCTVERSION 2,2,0,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -18,11 +18,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "rshc"
             VALUE "FileDescription", "r audio player"
-            VALUE "FileVersion", "2.1"
+            VALUE "FileVersion", "2.2.0"
             VALUE "InternalName", "r_audio_player"
             VALUE "OriginalFilename", "r audio player.exe"
             VALUE "ProductName", "r audio player"
-            VALUE "ProductVersion", "2.1"
+            VALUE "ProductVersion", "2.2.0"
         END
     END
     BLOCK "VarFileInfo"

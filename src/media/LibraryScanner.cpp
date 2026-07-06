@@ -2,12 +2,17 @@
 
 #include <algorithm>
 #include <QCollator>
+#include <QCryptographicHash>
 #include <QDateTime>
 #include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
 #include <QHash>
 #include <QRegularExpression>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QSettings>
 #include <QSet>
 #include <QUrl>
 #include <tuple>
@@ -72,6 +77,30 @@ namespace
         return {};
     }
 
+    QString propertyLyrics(const TagLib::PropertyMap& properties)
+    {
+        QStringList chunks;
+        for (const QString& name : { QStringLiteral("UNSYNCEDLYRICS"), QStringLiteral("UNSYNCED LYRICS"), QStringLiteral("LYRICS"), QStringLiteral("LYRIC") })
+        {
+            const QByteArray key = name.toUtf8().toUpper();
+            const TagLib::String tagKey(key.constData(), TagLib::String::UTF8);
+            const auto it = properties.find(tagKey);
+            if (it == properties.end())
+            {
+                continue;
+            }
+            for (const TagLib::String& value : it->second)
+            {
+                const QString text = QString::fromUtf8(value.to8Bit(true).c_str()).trimmed();
+                if (!text.isEmpty())
+                {
+                    chunks << text;
+                }
+            }
+        }
+        return chunks.join(QStringLiteral("\n")).trimmed();
+    }
+
     unsigned int numberFromText(const QString& text)
     {
         const QRegularExpression re(QStringLiteral("^(\\d+)"));
@@ -97,6 +126,11 @@ namespace
 
     QString albumKey(const Track& track)
     {
+        if (track.cdTrack)
+        {
+            return QStringLiteral("cd") + QChar(0x1f) + track.albumArtist.toCaseFolded() + QChar(0x1f) + track.album.toCaseFolded();
+        }
+
         if (track.remoteSite)
         {
             return QStringLiteral("remote") + QChar(0x1f) + QString::number(track.releaseOrder) + QChar(0x1f) + track.album.toCaseFolded();
@@ -108,6 +142,96 @@ namespace
     bool containsFolded(const QString& value, const QString& query)
     {
         return value.toCaseFolded().contains(query.toCaseFolded());
+    }
+
+
+    QString scanCacheKey(const QString& path)
+    {
+        return QStringLiteral("libraryScanCache/") + QString::fromLatin1(QCryptographicHash::hash(path.toUtf8(), QCryptographicHash::Sha1).toHex());
+    }
+
+    QJsonArray toJsonArray(const QStringList& values)
+    {
+        QJsonArray array;
+
+        for (const QString& value : values)
+        {
+            array.append(value);
+        }
+
+        return array;
+    }
+
+    QStringList fromJsonStringArray(const QJsonArray& array)
+    {
+        QStringList values;
+
+        for (const QJsonValue& value : array)
+        {
+            values << value.toString();
+        }
+
+        return values;
+    }
+
+    bool loadCachedTrack(const QString& path, const QFileInfo& info, int id, Track& track)
+    {
+        const QByteArray bytes = QSettings().value(scanCacheKey(info.absoluteFilePath())).toByteArray();
+
+        if (bytes.isEmpty())
+        {
+            return false;
+        }
+
+        const QJsonObject object = QJsonDocument::fromJson(bytes).object();
+
+        if (object.value(QStringLiteral("size")).toVariant().toLongLong() != info.size() || object.value(QStringLiteral("modified")).toVariant().toLongLong() != info.lastModified().toMSecsSinceEpoch())
+        {
+            return false;
+        }
+
+        track = Track{};
+        track.id = id;
+        track.discNo = object.value(QStringLiteral("discNo")).toInt();
+        track.trackNo = object.value(QStringLiteral("trackNo")).toInt();
+        track.durationMs = object.value(QStringLiteral("durationMs")).toVariant().toLongLong();
+        track.album = object.value(QStringLiteral("album")).toString();
+        track.albumArtist = object.value(QStringLiteral("albumArtist")).toString();
+        track.title = object.value(QStringLiteral("title")).toString();
+        track.path = path;
+        track.artists = fromJsonStringArray(object.value(QStringLiteral("artists")).toArray());
+        track.metadataComplete = object.value(QStringLiteral("metadataComplete")).toBool();
+        track.metadata = fromJsonStringArray(object.value(QStringLiteral("metadata")).toArray());
+        track.coverPath = object.value(QStringLiteral("coverPath")).toString();
+        track.releaseDate = object.value(QStringLiteral("releaseDate")).toString();
+        track.unsyncedLyrics = object.value(QStringLiteral("unsyncedLyrics")).toString();
+        track.releaseOrder = object.value(QStringLiteral("releaseOrder")).toInt();
+        track.remoteSite = object.value(QStringLiteral("remoteSite")).toBool();
+        track.cdTrack = object.value(QStringLiteral("cdTrack")).toBool();
+        return true;
+    }
+
+    void saveCachedTrack(const QFileInfo& info, const Track& track)
+    {
+        QJsonObject object;
+        object.insert(QStringLiteral("size"), QString::number(info.size()));
+        object.insert(QStringLiteral("modified"), QString::number(info.lastModified().toMSecsSinceEpoch()));
+        object.insert(QStringLiteral("discNo"), int(track.discNo));
+        object.insert(QStringLiteral("trackNo"), int(track.trackNo));
+        object.insert(QStringLiteral("durationMs"), QString::number(track.durationMs));
+        object.insert(QStringLiteral("album"), track.album);
+        object.insert(QStringLiteral("albumArtist"), track.albumArtist);
+        object.insert(QStringLiteral("title"), track.title);
+        object.insert(QStringLiteral("artists"), toJsonArray(track.artists));
+        object.insert(QStringLiteral("metadataComplete"), track.metadataComplete);
+        object.insert(QStringLiteral("metadata"), toJsonArray(track.metadata));
+        object.insert(QStringLiteral("coverPath"), track.coverPath);
+        object.insert(QStringLiteral("releaseDate"), track.releaseDate);
+        object.insert(QStringLiteral("unsyncedLyrics"), track.unsyncedLyrics);
+        object.insert(QStringLiteral("releaseOrder"), track.releaseOrder);
+        object.insert(QStringLiteral("remoteSite"), track.remoteSite);
+        object.insert(QStringLiteral("cdTrack"), track.cdTrack);
+        QSettings().setValue(scanCacheKey(info.absoluteFilePath()), QJsonDocument(object).toJson(QJsonDocument::Compact));
     }
 }
 
@@ -170,7 +294,7 @@ void LibraryScanner::setRemoteTracks(const QVector<Track>& tracks)
 
     for (Track track : allTracks)
     {
-        if (!track.remoteSite)
+        if (!track.remoteSite && !track.cdTrack)
         {
             track.id = locals.size();
             locals << track;
@@ -184,6 +308,65 @@ void LibraryScanner::setRemoteTracks(const QVector<Track>& tracks)
         Track track = remoteTracks[i];
         track.id = allTracks.size();
         track.remoteSite = true;
+        track.cdTrack = false;
+        allTracks << track;
+    }
+
+    for (int i = 0; i < cdTracks.size(); ++i)
+    {
+        Track track = cdTracks[i];
+        track.id = allTracks.size();
+        track.remoteSite = false;
+        track.cdTrack = true;
+        allTracks << track;
+    }
+
+    rebuildAlbums();
+    Q_EMIT scanFinished();
+}
+
+void LibraryScanner::setCdTracks(const QVector<Track>& tracks)
+{
+    cdTracks.clear();
+
+    for (Track track : tracks)
+    {
+        track.remoteSite = false;
+        track.cdTrack = true;
+        cdTracks << track;
+    }
+
+    std::sort(cdTracks.begin(), cdTracks.end(), [](const Track& a, const Track& b) {
+        return std::tie(a.album, a.discNo, a.trackNo, a.title, a.path) < std::tie(b.album, b.discNo, b.trackNo, b.title, b.path);
+    });
+
+    QVector<Track> locals;
+    locals.reserve(allTracks.size());
+
+    for (Track track : allTracks)
+    {
+        if (!track.remoteSite && !track.cdTrack)
+        {
+            track.id = locals.size();
+            locals << track;
+        }
+    }
+
+    allTracks = locals;
+
+    for (Track track : remoteTracks)
+    {
+        track.id = allTracks.size();
+        track.remoteSite = true;
+        track.cdTrack = false;
+        allTracks << track;
+    }
+
+    for (Track track : cdTracks)
+    {
+        track.id = allTracks.size();
+        track.remoteSite = false;
+        track.cdTrack = true;
         allTracks << track;
     }
 
@@ -299,6 +482,7 @@ Track LibraryScanner::readTrack(const QString& path, int id)
             const QString artist = propertyFirst(props, { QStringLiteral("ARTIST"), QStringLiteral("ARTISTS"), QStringLiteral("COMPOSER") });
             const QString disc = propertyFirst(props, { QStringLiteral("DISCNUMBER"), QStringLiteral("DISC") });
             const QString trackNo = propertyFirst(props, { QStringLiteral("TRACKNUMBER"), QStringLiteral("TRACK") });
+            track.unsyncedLyrics = propertyLyrics(props);
 
             if (!albumArtist.isEmpty())
             {
@@ -420,7 +604,14 @@ void LibraryScanner::scan(const QStringList& roots)
                 continue;
             }
 
-            Track track = readTrack(path, allTracks.size());
+            Track track;
+            QFileInfo info(path);
+
+            if (!loadCachedTrack(path, info, allTracks.size(), track))
+            {
+                track = readTrack(path, allTracks.size());
+                saveCachedTrack(info, track);
+            }
 
             if (!includeIncompleteMetadata && !track.metadataComplete)
             {
@@ -436,6 +627,16 @@ void LibraryScanner::scan(const QStringList& roots)
     for (Track track : remoteTracks)
     {
         track.id = allTracks.size();
+        track.remoteSite = true;
+        track.cdTrack = false;
+        allTracks.push_back(std::move(track));
+    }
+
+    for (Track track : cdTracks)
+    {
+        track.id = allTracks.size();
+        track.remoteSite = false;
+        track.cdTrack = true;
         allTracks.push_back(std::move(track));
     }
 
@@ -493,6 +694,7 @@ void LibraryScanner::rebuildAlbums()
             }
 
             album.remoteSite = album.remoteSite || track->remoteSite;
+            album.cdTrack = album.cdTrack || track->cdTrack;
 
             if (album.coverPath.isEmpty())
             {
@@ -535,7 +737,7 @@ void LibraryScanner::rebuildAlbums()
     });
 }
 
-QVector<int> LibraryScanner::searchAlbums(const QString& query) const
+QVector<int> LibraryScanner::searchAlbums(const QString& query, bool extended) const
 {
     QVector<int> result;
     const QString q = query.simplified();
@@ -554,7 +756,26 @@ QVector<int> LibraryScanner::searchAlbums(const QString& query) const
         {
             const Track& track = allTracks[id];
 
-            if (containsFolded(track.title, q) || containsFolded(track.displayArtist(), q))
+            bool match = containsFolded(track.title, q) || containsFolded(track.displayArtist(), q);
+
+            if (!match && extended)
+            {
+                match = containsFolded(track.album, q) || containsFolded(track.albumArtist, q) || containsFolded(track.releaseDate, q) || containsFolded(track.path, q) || containsFolded(track.unsyncedLyrics, q);
+
+                if (!match)
+                {
+                    for (const QString& meta : track.metadata)
+                    {
+                        if (containsFolded(meta, q))
+                        {
+                            match = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (match)
             {
                 result.push_back(i);
                 break;
@@ -565,7 +786,7 @@ QVector<int> LibraryScanner::searchAlbums(const QString& query) const
     return result;
 }
 
-QVector<int> LibraryScanner::searchTracksInAlbum(int albumIndex, const QString& query) const
+QVector<int> LibraryScanner::searchTracksInAlbum(int albumIndex, const QString& query, bool extended) const
 {
     QVector<int> result;
 
@@ -581,7 +802,26 @@ QVector<int> LibraryScanner::searchTracksInAlbum(int albumIndex, const QString& 
     {
         const Track& track = allTracks[id];
 
-        if (q.isEmpty() || containsFolded(track.title, q) || containsFolded(track.displayArtist(), q) || containsFolded(track.album, q))
+        bool match = q.isEmpty() || containsFolded(track.title, q) || containsFolded(track.displayArtist(), q) || containsFolded(track.album, q);
+
+        if (!match && extended)
+        {
+            match = containsFolded(track.albumArtist, q) || containsFolded(track.releaseDate, q) || containsFolded(track.path, q) || containsFolded(track.unsyncedLyrics, q);
+
+            if (!match)
+            {
+                for (const QString& meta : track.metadata)
+                {
+                    if (containsFolded(meta, q))
+                    {
+                        match = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (match)
         {
             result.push_back(id);
         }

@@ -6,15 +6,20 @@
 
 #include "audio/PlaybackEngine.h"
 
+#include "cd/RipCore.h"
+
 #include <QFile>
 #include <QMetaObject>
 #include <QPointer>
 #include <QRandomGenerator>
 #include <QSet>
+#include <QStringList>
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -153,6 +158,27 @@ namespace
         }
     };
 
+
+    QString metadataValue(const Track& track, const QString& prefix)
+    {
+        for (const QString& line : track.metadata)
+        {
+            if (line.startsWith(prefix, Qt::CaseInsensitive))
+            {
+                return line.mid(prefix.size()).trimmed();
+            }
+        }
+
+        return {};
+    }
+
+    int metadataInt(const Track& track, const QString& prefix, int fallback)
+    {
+        bool ok = false;
+        const int value = metadataValue(track, prefix).toInt(&ok);
+        return ok ? value : fallback;
+    }
+
     struct DecodedSource final : AudioSource
     {
         std::shared_ptr<DecodedAudio> audio;
@@ -233,6 +259,324 @@ namespace
     };
 
 
+    struct CdAudioSource final : AudioSource
+    {
+        RapCdAudioStream* stream = nullptr;
+        int outputRate = defaultOutputRate;
+        double sourcePos = 0.0;
+        qint64 bufferStart = 0;
+        QVector<short> pcmBuffer;
+        QString lastError;
+        int sourceDuration = 0;
+        std::thread reader;
+        mutable std::mutex bufferMutex;
+        std::condition_variable bufferChanged;
+        bool closing = false;
+        bool eof = false;
+        bool seekPending = false;
+        int seekFrame = 0;
+        int bufferGeneration = 0;
+        static constexpr int cdRate = 44100;
+        static constexpr int initialBufferFrames = cdRate;
+        static constexpr int targetBufferFrames = cdRate * 8;
+        static constexpr int maxBufferFrames = cdRate * 12;
+        static constexpr int readChunkFrames = cdRate / 2;
+
+        explicit CdAudioSource(const Track& track, int rate) : outputRate(rate > 0 ? rate : defaultOutputRate)
+        {
+            const QString drive = metadataValue(track, QStringLiteral("cd.drive: "));
+            const int number = metadataInt(track, QStringLiteral("cd.track: "), int(track.trackNo));
+            QByteArray driveBytes = QFile::encodeName(drive);
+            RapCdRipRequest request{};
+            request.backend = RAP_CD_BACKEND_RCD;
+            request.drive = driveBytes.isEmpty() ? nullptr : driveBytes.constData();
+            request.error_correction = "none";
+            char error[512] = { 0 };
+            stream = rap_cd_open_audio_stream(&request, number, nullptr, error, sizeof(error));
+
+            if (!stream)
+            {
+                lastError = QString::fromUtf8(error[0] ? error : "could not open cd stream");
+                return;
+            }
+
+            sourceDuration = rap_cd_audio_stream_duration(stream);
+
+            if (sourceDuration <= 0)
+            {
+                lastError = QStringLiteral("cd track is empty");
+                rap_cd_close_audio_stream(stream);
+                stream = nullptr;
+                return;
+            }
+
+            reader = std::thread([this] { readAheadLoop(); });
+
+            std::unique_lock lock(bufferMutex);
+            bufferChanged.wait_for(lock, std::chrono::milliseconds(1500), [this] {
+                return closing || eof || !lastError.isEmpty() || pcmBuffer.size() / 2 >= initialBufferFrames;
+            });
+        }
+
+        ~CdAudioSource() override
+        {
+            {
+                std::lock_guard lock(bufferMutex);
+                closing = true;
+                seekPending = false;
+            }
+
+            bufferChanged.notify_all();
+
+            if (reader.joinable())
+            {
+                reader.join();
+            }
+
+            if (stream)
+            {
+                rap_cd_close_audio_stream(stream);
+                stream = nullptr;
+            }
+        }
+
+        void readAheadLoop()
+        {
+            QVector<short> temp(readChunkFrames * 2);
+
+            for (;;)
+            {
+                int localSeek = -1;
+                int want = 0;
+                int localGeneration = 0;
+
+                {
+                    std::unique_lock lock(bufferMutex);
+                    bufferChanged.wait(lock, [this] {
+                        return closing || seekPending || (!eof && lastError.isEmpty() && pcmBuffer.size() / 2 < targetBufferFrames);
+                    });
+
+                    if (closing)
+                    {
+                        return;
+                    }
+
+                    if (seekPending)
+                    {
+                        localSeek = seekFrame;
+                        seekPending = false;
+                        eof = false;
+                        ++bufferGeneration;
+                        sourcePos = double(localSeek);
+                        bufferStart = localSeek;
+                        pcmBuffer.clear();
+                    }
+
+                    const int bufferedFrames = pcmBuffer.size() / 2;
+                    const qint64 readPos = bufferStart + bufferedFrames;
+
+                    if (!eof && lastError.isEmpty() && readPos < sourceDuration)
+                    {
+                        want = qMin(readChunkFrames, qMin(maxBufferFrames - bufferedFrames, sourceDuration - int(readPos)));
+                        localGeneration = bufferGeneration;
+                    }
+                }
+
+                if (localSeek >= 0 && !rap_cd_audio_stream_seek(stream, localSeek))
+                {
+                    std::lock_guard lock(bufferMutex);
+                    lastError = QStringLiteral("could not seek cd stream");
+                    bufferChanged.notify_all();
+                    continue;
+                }
+
+                if (want <= 0)
+                {
+                    std::lock_guard lock(bufferMutex);
+                    if (bufferStart + pcmBuffer.size() / 2 >= sourceDuration)
+                    {
+                        eof = true;
+                    }
+                    bufferChanged.notify_all();
+                    continue;
+                }
+
+                char error[512] = { 0 };
+                const int read = rap_cd_audio_stream_read(stream, temp.data(), want, error, sizeof(error));
+
+                {
+                    std::lock_guard lock(bufferMutex);
+
+                    if (localGeneration != bufferGeneration)
+                    {
+                    }
+                    else if (read <= 0)
+                    {
+                        if (bufferStart + pcmBuffer.size() / 2 >= sourceDuration)
+                        {
+                            eof = true;
+                        }
+                        else
+                        {
+                            lastError = QString::fromUtf8(error[0] ? error : "cd read failed");
+                        }
+                    }
+                    else
+                    {
+                        const qsizetype oldSize = pcmBuffer.size();
+                        pcmBuffer.resize(oldSize + read * 2);
+                        std::copy(temp.constBegin(), temp.constBegin() + read * 2, pcmBuffer.begin() + oldSize);
+
+                        if (bufferStart + pcmBuffer.size() / 2 >= sourceDuration)
+                        {
+                            eof = true;
+                        }
+                    }
+                }
+
+                bufferChanged.notify_all();
+            }
+        }
+
+        bool hasFrameLocked(qint64 frame) const
+        {
+            return frame >= bufferStart && frame < bufferStart + pcmBuffer.size() / 2;
+        }
+
+        float sampleAtLocked(qint64 frame, int channel) const
+        {
+            const qint64 index = frame - bufferStart;
+
+            if (index < 0 || index >= pcmBuffer.size() / 2)
+            {
+                return 0.0f;
+            }
+
+            return qBound(-1.0f, float(pcmBuffer[int(index) * 2 + channel]) / 32768.0f, 1.0f);
+        }
+
+        void trimBufferLocked()
+        {
+            const qint64 keepBefore = qMax<qint64>(0, qint64(std::floor(sourcePos)) - 4);
+            const qint64 trim = keepBefore - bufferStart;
+
+            if (trim <= 4096 || trim >= pcmBuffer.size() / 2)
+            {
+                return;
+            }
+
+            pcmBuffer.erase(pcmBuffer.begin(), pcmBuffer.begin() + int(trim * 2));
+            bufferStart += trim;
+        }
+
+        qint64 read(float* out, qint64 frames) override
+        {
+            if (!out || frames <= 0)
+            {
+                return 0;
+            }
+
+            std::unique_lock lock(bufferMutex);
+
+            if (!stream || sourceDuration <= 0 || !lastError.isEmpty())
+            {
+                return 0;
+            }
+
+            const double ratio = double(cdRate) / double(outputRate > 0 ? outputRate : cdRate);
+            qint64 produced = 0;
+
+            while (produced < frames && sourcePos < double(sourceDuration))
+            {
+                const qint64 base = qint64(std::floor(sourcePos));
+                const qint64 next = qMin<qint64>(base + 1, sourceDuration - 1);
+                const float frac = float(sourcePos - double(base));
+
+                if (!hasFrameLocked(base) || !hasFrameLocked(next))
+                {
+                    break;
+                }
+
+                for (int channel = 0; channel < 2; ++channel)
+                {
+                    const float a = sampleAtLocked(base, channel);
+                    const float b = sampleAtLocked(next, channel);
+                    out[produced * 2 + channel] = a + (b - a) * frac;
+                }
+
+                sourcePos += ratio;
+                ++produced;
+            }
+
+            trimBufferLocked();
+            const bool atEnd = sourcePos >= double(sourceDuration) && eof;
+            const bool underrun = produced < frames && !atEnd && lastError.isEmpty();
+
+            if (underrun)
+            {
+                std::fill(out + produced * 2, out + frames * 2, 0.0f);
+                produced = frames;
+            }
+
+            lock.unlock();
+            bufferChanged.notify_all();
+            return produced;
+        }
+
+        void seek(qint64 ms) override
+        {
+            if (!stream)
+            {
+                return;
+            }
+
+            const int frame = int(std::clamp<double>(double(ms) * double(cdRate) / 1000.0, 0.0, double(sourceDuration)));
+
+            {
+                std::lock_guard lock(bufferMutex);
+                seekFrame = frame;
+                seekPending = true;
+                ++bufferGeneration;
+                eof = false;
+                lastError.clear();
+                sourcePos = double(frame);
+                bufferStart = frame;
+                pcmBuffer.clear();
+            }
+
+            bufferChanged.notify_all();
+        }
+
+        qint64 positionMs() const override
+        {
+            std::lock_guard lock(bufferMutex);
+            return qint64(sourcePos * 1000.0 / double(cdRate));
+        }
+
+        qint64 durationMs() const override
+        {
+            return qint64(double(sourceDuration) * 1000.0 / double(cdRate));
+        }
+
+        bool valid() const override
+        {
+            std::lock_guard lock(bufferMutex);
+            return stream != nullptr && sourceDuration > 0 && lastError.isEmpty();
+        }
+
+        QString error() const override
+        {
+            std::lock_guard lock(bufferMutex);
+            return lastError;
+        }
+    };
+
+
+    std::shared_ptr<AudioSource> makeCdSource(const Track& track, int sampleRate)
+    {
+        return std::make_shared<CdAudioSource>(track, sampleRate);
+    }
+
     std::shared_ptr<AudioSource> makeSource(const QString& path, int sampleRate)
     {
         auto stream = std::make_shared<MiniaudioSource>(path, sampleRate);
@@ -254,6 +598,7 @@ struct PlaybackEngine::Impl
     bool contextReady = false;
     ma_device device{};
     bool deviceReady = false;
+    bool deviceRunning = false;
     mutable std::mutex mutex;
     PlaybackEngine::State state = PlaybackEngine::State::Stopped;
     Track currentTrack;
@@ -277,6 +622,38 @@ struct PlaybackEngine::Impl
     QTimer positionTimer;
 };
 
+bool PlaybackEngine::startOutputDevice()
+{
+    if (!impl || !impl->deviceReady)
+    {
+        return false;
+    }
+
+    if (impl->deviceRunning)
+    {
+        return true;
+    }
+
+    if (ma_device_start(&impl->device) != MA_SUCCESS)
+    {
+        return false;
+    }
+
+    impl->deviceRunning = true;
+    return true;
+}
+
+void PlaybackEngine::stopOutputDevice()
+{
+    if (!impl || !impl->deviceReady || !impl->deviceRunning)
+    {
+        return;
+    }
+
+    ma_device_stop(&impl->device);
+    impl->deviceRunning = false;
+}
+
 PlaybackEngine::PlaybackEngine(QObject* parent) : QObject(parent), impl(std::make_unique<Impl>())
 {
     qRegisterMetaType<PlaybackEngine::State>();
@@ -292,6 +669,7 @@ PlaybackEngine::~PlaybackEngine()
 
     if (impl->deviceReady)
     {
+        stopOutputDevice();
         ma_device_uninit(&impl->device);
         impl->deviceReady = false;
     }
@@ -442,6 +820,7 @@ bool PlaybackEngine::init()
                         std::fill(out + written * internalChannels, out + frameCount * internalChannels, 0.0f);
                         QMetaObject::invokeMethod(self, [self, hasFallback, fallbackTrack] {
                             self->impl->positionTimer.stop();
+                            self->stopOutputDevice();
                             self->impl->levelL.store(0.0f);
                             self->impl->levelR.store(0.0f);
                             for (auto& band : self->impl->spectrum) { band.store(0.0f); }
@@ -584,16 +963,7 @@ bool PlaybackEngine::init()
     }
 
     impl->deviceReady = true;
-
-    if (ma_device_start(&impl->device) != MA_SUCCESS)
-    {
-        ma_device_uninit(&impl->device);
-        impl->deviceReady = false;
-        setState(State::Error);
-        Q_EMIT errorOccured(QStringLiteral("could not start audio device"));
-        return false;
-    }
-
+    impl->deviceRunning = false;
     return true;
 }
 
@@ -680,11 +1050,25 @@ void PlaybackEngine::setState(State value)
     {
         if (value == State::Playing)
         {
+            if (!startOutputDevice())
+            {
+                {
+                    std::lock_guard lock(impl->mutex);
+                    impl->state = State::Error;
+                }
+
+                impl->positionTimer.stop();
+                Q_EMIT errorOccured(QStringLiteral("could not start audio device"));
+                Q_EMIT stateChanged(State::Error);
+                return;
+            }
+
             impl->positionTimer.start();
         }
-        else if (value == State::Stopped || value == State::Paused || value == State::Error)
+        else
         {
             impl->positionTimer.stop();
+            stopOutputDevice();
         }
 
         Q_EMIT stateChanged(value);
@@ -732,6 +1116,22 @@ void PlaybackEngine::playNow(const Track& track)
     QString lastError;
     Track playableTrack = track;
 
+    if (track.cdTrack && metadataValue(track, QStringLiteral("cd.file: ")).compare(QStringLiteral("true"), Qt::CaseInsensitive) != 0)
+    {
+        source = makeCdSource(track, impl->sampleRate);
+
+        if (source && source->valid())
+        {
+            playableTrack.durationMs = source->durationMs();
+            setCurrentSource(playableTrack, std::static_pointer_cast<void>(source), true);
+            return;
+        }
+
+        setState(State::Error);
+        Q_EMIT errorOccured(QStringLiteral("could not decode %1: %2").arg(track.title, source ? source->error() : QStringLiteral("cd stream failed")));
+        return;
+    }
+
     for (const QString& attempt : attempts)
     {
         source = makeSource(attempt, impl->sampleRate);
@@ -757,6 +1157,74 @@ void PlaybackEngine::playNow(const Track& track)
     }
 
     setCurrentSource(playableTrack, std::static_pointer_cast<void>(source), true);
+}
+
+void PlaybackEngine::playNowPaused(const Track& track)
+{
+    if (!init())
+    {
+        return;
+    }
+
+    setState(State::Loading);
+    invalidatePreload();
+    QStringList attempts;
+    attempts << track.path;
+
+    for (const QString& line : track.metadata)
+    {
+        if (line.startsWith(QStringLiteral("audio alternate: ")))
+        {
+            attempts << line.mid(QStringLiteral("audio alternate: ").size()).trimmed();
+        }
+    }
+
+    attempts.removeDuplicates();
+    std::shared_ptr<AudioSource> source;
+    QString lastError;
+    Track playableTrack = track;
+
+    if (track.cdTrack && metadataValue(track, QStringLiteral("cd.file: ")).compare(QStringLiteral("true"), Qt::CaseInsensitive) != 0)
+    {
+        source = makeCdSource(track, impl->sampleRate);
+
+        if (source && source->valid())
+        {
+            playableTrack.durationMs = source->durationMs();
+            setCurrentSource(playableTrack, std::static_pointer_cast<void>(source), false);
+            return;
+        }
+
+        setState(State::Error);
+        Q_EMIT errorOccured(QStringLiteral("could not decode %1: %2").arg(track.title, source ? source->error() : QStringLiteral("cd stream failed")));
+        return;
+    }
+
+    for (const QString& attempt : attempts)
+    {
+        source = makeSource(attempt, impl->sampleRate);
+
+        if (source && source->valid())
+        {
+            playableTrack.path = attempt;
+            if (playableTrack.durationMs <= 0)
+            {
+                playableTrack.durationMs = source->durationMs();
+            }
+            break;
+        }
+
+        lastError = source ? source->error() : QStringLiteral("decode failed");
+    }
+
+    if (!source || !source->valid())
+    {
+        setState(State::Error);
+        Q_EMIT errorOccured(QStringLiteral("could not decode %1: %2").arg(track.title, lastError.isEmpty() ? QStringLiteral("decode failed") : lastError));
+        return;
+    }
+
+    setCurrentSource(playableTrack, std::static_pointer_cast<void>(source), false);
 }
 
 void PlaybackEngine::enqueue(const Track& track)
@@ -793,6 +1261,17 @@ void PlaybackEngine::clearQueue()
 
     invalidatePreload();
     emitQueue();
+}
+
+void PlaybackEngine::setQueue(const QVector<Track>& tracks)
+{
+    {
+        std::lock_guard lock(impl->mutex);
+        impl->queue = tracks;
+    }
+
+    emitQueue();
+    beginPreload();
 }
 
 void PlaybackEngine::shuffleQueue()
@@ -1109,8 +1588,10 @@ void PlaybackEngine::setOutputConfig(const QString& deviceName, int sampleRate, 
     if (wasReady)
     {
         stop();
+        stopOutputDevice();
         ma_device_uninit(&impl->device);
         impl->deviceReady = false;
+        impl->deviceRunning = false;
         init();
     }
 }
@@ -1139,6 +1620,12 @@ void PlaybackEngine::beginPreload()
         }
 
         target = impl->queue.front();
+
+        if (target.cdTrack && metadataValue(target, QStringLiteral("cd.file: ")).compare(QStringLiteral("true"), Qt::CaseInsensitive) != 0)
+        {
+            return;
+        }
+
         impl->loadingNext = true;
     }
 
@@ -1159,18 +1646,30 @@ void PlaybackEngine::beginPreload()
         std::shared_ptr<AudioSource> source;
         Track playableTarget = target;
 
-        for (const QString& attempt : attempts)
+        if (target.cdTrack && metadataValue(target, QStringLiteral("cd.file: ")).compare(QStringLiteral("true"), Qt::CaseInsensitive) != 0)
         {
-            source = makeSource(attempt, guard ? guard->impl->sampleRate : defaultOutputRate);
+            source = makeCdSource(target, guard ? guard->impl->sampleRate : defaultOutputRate);
 
             if (source && source->valid())
             {
-                playableTarget.path = attempt;
-                if (playableTarget.durationMs <= 0)
+                playableTarget.durationMs = source->durationMs();
+            }
+        }
+        else
+        {
+            for (const QString& attempt : attempts)
+            {
+                source = makeSource(attempt, guard ? guard->impl->sampleRate : defaultOutputRate);
+
+                if (source && source->valid())
                 {
-                    playableTarget.durationMs = source->durationMs();
+                    playableTarget.path = attempt;
+                    if (playableTarget.durationMs <= 0)
+                    {
+                        playableTarget.durationMs = source->durationMs();
+                    }
+                    break;
                 }
-                break;
             }
         }
 

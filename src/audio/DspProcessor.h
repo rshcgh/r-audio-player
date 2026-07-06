@@ -6,7 +6,7 @@
 struct DspSettings
 {
     bool enabled = false;
-    bool limiter = true;
+    bool limiter = false;
     double preampDb = 0.0;
     double balance = 0.0;
     double stereoWidth = 1.0;

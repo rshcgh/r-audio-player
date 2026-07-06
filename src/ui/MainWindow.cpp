@@ -1,10 +1,16 @@
 #include "ui/MainWindow.h"
 
 #include <QAction>
+#include <QAbstractButton>
+#include <QAbstractScrollArea>
 #include <QAbstractAnimation>
 #include <QAbstractSpinBox>
 #include <QApplication>
 #include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <functional>
+#include <atomic>
 #include <memory>
 #include <tuple>
 #include <QBoxLayout>
@@ -15,6 +21,7 @@
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
+#include <QDirIterator>
 #include <QMap>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -23,24 +30,36 @@
 #include <QProcess>
 #include <QPropertyAnimation>
 #include <QProgressBar>
+#include <QPlainTextEdit>
+#include <QPointer>
+#include <QProgressDialog>
+#include <QQueue>
 #include <QMimeData>
+#include <QMouseEvent>
 #include <QDropEvent>
 #include <QDrag>
 #include <QDragEnterEvent>
 #include <QDragMoveEvent>
 #include <QEvent>
+#include <QEventLoop>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QFileDialog>
 #include <QFileInfo>
 #include <QFrame>
+#include <QFuture>
 #include <QFontMetrics>
+#include <QFormLayout>
 #include <QSignalBlocker>
 #include <QTextStream>
+#include <QTimer>
 #include <QTabBar>
+#include <QTabWidget>
+#include <QThread>
 #include <QStandardPaths>
 #include <QInputDialog>
-#include <QGraphicsBlurEffect>
 #include <QGraphicsEffect>
+#include <QGridLayout>
 #include <QGuiApplication>
 #include <QHeaderView>
 #include <QImageReader>
@@ -49,11 +68,14 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonArray>
+#include <QLineEdit>
 #include <QMenu>
 #include <QMessageBox>
+#include <QMetaObject>
 #include <QMovie>
 #include <QNetworkReply>
 #include <QPainter>
+#include <QPaintEvent>
 #include <QRandomGenerator>
 #include <QRegularExpression>
 #include <QResizeEvent>
@@ -65,18 +87,30 @@
 #include <QStyledItemDelegate>
 #include <QSplitter>
 #include <QStorageInfo>
+#include <QStyle>
 #include <QUrlQuery>
 #include <QUrl>
 #include <QVariant>
+#include <QWheelEvent>
 #include <QVersionNumber>
+#include <QtConcurrent>
+
+#include <taglib/audioproperties.h>
+#include <taglib/fileref.h>
+#include <taglib/tag.h>
+#include <taglib/tpropertymap.h>
 
 #include "app/Skin.h"
+#include "app/DiscordRichPresence.h"
+#include "app/PortablePaths.h"
 #include "media/ArtworkReader.h"
 #include "media/AudioDecoder.h"
 #include "ui/SettingsDialog.h"
+#include "ui/PlaylistTrackTreeWidget.h"
+#include "cd/RipCore.h"
 
 #ifndef APP_VERSION
-#define APP_VERSION "2.1"
+#define APP_VERSION "2.2.0"
 #endif
 
 namespace
@@ -89,6 +123,70 @@ namespace
         auto* label = new QLabel(text, parent);
         label->setProperty("muted", true);
         return label;
+    }
+
+    int qtCdFindExecutable(const char* name, char* outPath, size_t outSize, void*)
+    {
+        if (!name || !outPath || outSize == 0)
+        {
+            return 0;
+        }
+
+        const QString path = QStandardPaths::findExecutable(QString::fromUtf8(name));
+        const QByteArray bytes = QFile::encodeName(path);
+
+        if (bytes.isEmpty() || static_cast<size_t>(bytes.size() + 1) > outSize)
+        {
+            outPath[0] = '\0';
+            return 0;
+        }
+
+        memcpy(outPath, bytes.constData(), static_cast<size_t>(bytes.size() + 1));
+        return 1;
+    }
+
+    QStringList qtCdPlanArguments(const RapCdRipPlan& plan)
+    {
+        QStringList out;
+
+        for (int i = 0; i < plan.argument_count; ++i)
+        {
+            out << QFile::decodeName(plan.arguments[i]);
+        }
+
+        return out;
+    }
+
+    struct QtCdRipProgressContext
+    {
+        QPointer<QProgressDialog> dialog;
+        std::atomic_bool cancelled { false };
+    };
+
+    int qtCdRipProgress(const RapCdProgress* progress, void* user)
+    {
+        auto* context = static_cast<QtCdRipProgressContext*>(user);
+
+        if (!context || context->cancelled.load())
+        {
+            return 0;
+        }
+
+        if (progress && context->dialog)
+        {
+            const int value = qBound(0, progress->percent, 100);
+            const QString text = QString::fromUtf8(progress->message ? progress->message : "ripping cd");
+            QPointer<QProgressDialog> dialog = context->dialog;
+            QMetaObject::invokeMethod(dialog.data(), [dialog, value, text] {
+                if (dialog)
+                {
+                    dialog->setValue(value);
+                    dialog->setLabelText(text);
+                }
+            }, Qt::QueuedConnection);
+        }
+
+        return 1;
     }
 
     QString htmlText(QString value)
@@ -154,6 +252,27 @@ namespace
         auto* b = new QPushButton(text, parent);
         b->setMinimumHeight(32);
         return b;
+    }
+
+    void repolishTree(QWidget* root)
+    {
+        if (!root || !qApp || !qApp->style())
+        {
+            return;
+        }
+
+        const QList<QWidget*> widgets = root->findChildren<QWidget*>();
+        QList<QWidget*> all;
+        all.reserve(widgets.size() + 1);
+        all << root;
+        all << widgets;
+
+        for (QWidget* widget : all)
+        {
+            widget->style()->unpolish(widget);
+            widget->style()->polish(widget);
+            widget->update();
+        }
     }
 
     QString durationCacheKey(const QString& url)
@@ -229,6 +348,141 @@ namespace
         return value.replace(QLatin1Char('\''), QStringLiteral("''"));
     }
 
+    TagLib::FileRef tagFileRef(const QString& path)
+    {
+#ifdef Q_OS_WIN
+        return TagLib::FileRef(reinterpret_cast<const wchar_t*>(path.utf16()), true, TagLib::AudioProperties::Average);
+#else
+        const QByteArray local = QFile::encodeName(path);
+        return TagLib::FileRef(local.constData(), true, TagLib::AudioProperties::Average);
+#endif
+    }
+
+    TagLib::String tagString(const QString& value)
+    {
+        return TagLib::String(value.toUtf8().constData(), TagLib::String::UTF8);
+    }
+
+    QString safeFileComponent(QString value)
+    {
+        value = value.simplified();
+        value.replace(QRegularExpression(QStringLiteral("[\\\\/:*?\"<>|]+")), QStringLiteral("_"));
+        value.replace(QRegularExpression(QStringLiteral("\\s+")), QStringLiteral(" "));
+        value = value.trimmed();
+        while (value.endsWith(QLatin1Char('.')))
+        {
+            value.chop(1);
+        }
+        return value.isEmpty() ? QStringLiteral("untitled") : value;
+    }
+
+    QString inferredTitleFromPath(const QString& path)
+    {
+        QString title = QFileInfo(path).completeBaseName();
+        title.remove(QRegularExpression(QStringLiteral("^\\s*\\d+[\\s._-]+")));
+        title.replace(QRegularExpression(QStringLiteral("[_]+")), QStringLiteral(" "));
+        return title.simplified();
+    }
+
+    int inferredTrackNumberFromPath(const QString& path)
+    {
+        const QRegularExpressionMatch match = QRegularExpression(QStringLiteral("^(\\d{1,3})")).match(QFileInfo(path).completeBaseName().trimmed());
+        return match.hasMatch() ? match.captured(1).toInt() : 0;
+    }
+
+    QString uniqueFilePath(const QString& requested)
+    {
+        QFileInfo info(requested);
+        QDir dir = info.dir();
+        const QString base = info.completeBaseName();
+        const QString suffix = info.suffix();
+        QString candidate = requested;
+        int index = 2;
+
+        while (QFileInfo::exists(candidate))
+        {
+            candidate = dir.filePath(QStringLiteral("%1 %2%3%4").arg(base).arg(index++).arg(suffix.isEmpty() ? QString() : QStringLiteral(".")).arg(suffix));
+        }
+
+        return candidate;
+    }
+
+    QStringList recentlyChangedAudioFiles(const QString& root, const QDateTime& since, const QString& suffix)
+    {
+        QStringList files;
+        const QString trimmedSuffix = suffix.trimmed();
+        const QStringList filters = trimmedSuffix.isEmpty()
+            ? QStringList{ QStringLiteral("*.wav"), QStringLiteral("*.flac"), QStringLiteral("*.mp3"), QStringLiteral("*.ogg"), QStringLiteral("*.m4a"), QStringLiteral("*.aac") }
+            : QStringList{ QStringLiteral("*.") + trimmedSuffix };
+        QDirIterator it(root, filters, QDir::Files, QDirIterator::Subdirectories);
+
+        while (it.hasNext())
+        {
+            const QString path = it.next();
+            const QFileInfo info(path);
+
+            if (info.lastModified() >= since.addSecs(-10))
+            {
+                files << path;
+            }
+        }
+
+        files.sort(Qt::CaseInsensitive);
+        return files;
+    }
+
+    bool writeTrackTags(const QString& path, const QString& title, const QString& artist, const QString& album, const QString& albumArtist, int trackNo, int discNo, const QString& lyrics)
+    {
+        TagLib::FileRef ref = tagFileRef(path);
+
+        if (ref.isNull() || !ref.file() || !ref.tag())
+        {
+            return false;
+        }
+
+        TagLib::Tag* tag = ref.tag();
+        tag->setTitle(tagString(title));
+        tag->setArtist(tagString(artist));
+        tag->setAlbum(tagString(album));
+        tag->setTrack(trackNo > 0 ? static_cast<unsigned int>(trackNo) : 0U);
+
+        TagLib::PropertyMap properties = ref.file()->properties();
+        properties.replace(TagLib::String("ALBUMARTIST", TagLib::String::UTF8), TagLib::StringList(tagString(albumArtist)));
+        properties.replace(TagLib::String("DISCNUMBER", TagLib::String::UTF8), TagLib::StringList(tagString(discNo > 0 ? QString::number(discNo) : QString())));
+        properties.replace(TagLib::String("UNSYNCEDLYRICS", TagLib::String::UTF8), TagLib::StringList(tagString(lyrics)));
+        ref.file()->setProperties(properties);
+        return ref.save();
+    }
+
+    bool touchUpMissingTrackTags(const Track& track)
+    {
+        if (track.remoteSite || track.path.isEmpty() || !QFileInfo::exists(track.path))
+        {
+            return false;
+        }
+
+        QFileInfo info(track.path);
+        const QString inferredTitle = inferredTitleFromPath(track.path);
+        const QString inferredAlbum = info.dir().dirName().simplified();
+        QDir artistDir = info.dir();
+        artistDir.cdUp();
+        const QString inferredArtist = artistDir.dirName().simplified();
+        const int inferredNumber = inferredTrackNumberFromPath(track.path);
+        const QString title = track.title.trimmed().isEmpty() ? inferredTitle : track.title;
+        const QString artist = track.displayArtist().trimmed().isEmpty() ? inferredArtist : track.displayArtist();
+        const QString album = track.album.trimmed().isEmpty() ? inferredAlbum : track.album;
+        const QString albumArtist = track.albumArtist.trimmed().isEmpty() ? artist : track.albumArtist;
+        const int trackNo = track.trackNo > 0 ? track.trackNo : inferredNumber;
+        const int discNo = track.discNo;
+
+        if (title == track.title && artist == track.displayArtist() && album == track.album && albumArtist == track.albumArtist && trackNo == track.trackNo && discNo == track.discNo)
+        {
+            return false;
+        }
+
+        return writeTrackTags(track.path, title, artist, album, albumArtist, trackNo, discNo, track.unsyncedLyrics);
+    }
+
     void moveDirectoryContents(const QString& from, const QString& to)
     {
         if (from.isEmpty() || to.isEmpty() || normalizedDirPath(from) == normalizedDirPath(to))
@@ -295,7 +549,7 @@ namespace
                 return;
             }
 
-            const QSize limit(qMax(1, width() - 22), qMax(1, height() - 22));
+            const QSize limit(qMax(1, width() - 12), qMax(1, height() - 12));
             setPixmap(source.scaled(limit, Qt::KeepAspectRatio, Qt::SmoothTransformation));
         }
     };
@@ -415,10 +669,10 @@ namespace
         }
     };
 
-    class PlaylistTrackTreeWidget : public QTreeWidget
+    class QueueTreeWidget : public QTreeWidget
     {
     public:
-        explicit PlaylistTrackTreeWidget(QWidget* parent = nullptr)
+        explicit QueueTreeWidget(QWidget* parent = nullptr)
             : QTreeWidget(parent)
         {
         }
@@ -426,37 +680,37 @@ namespace
     protected:
         void startDrag(Qt::DropActions supportedActions) override
         {
-            QVector<int> ids;
+            QVector<int> indexes;
 
             for (QTreeWidgetItem* item : selectedItems())
             {
                 if (item)
                 {
-                    const int id = item->data(0, Qt::UserRole).toInt();
+                    const int index = item->data(0, Qt::UserRole).toInt();
 
-                    if (!ids.contains(id))
+                    if (!indexes.contains(index))
                     {
-                        ids << id;
+                        indexes << index;
                     }
                 }
             }
 
-            if (ids.isEmpty() && currentItem())
+            if (indexes.isEmpty() && currentItem())
             {
-                ids << currentItem()->data(0, Qt::UserRole).toInt();
+                indexes << currentItem()->data(0, Qt::UserRole).toInt();
             }
 
-            if (ids.isEmpty())
+            if (indexes.isEmpty())
             {
                 QTreeWidget::startDrag(supportedActions);
                 return;
             }
 
             auto* mime = new QMimeData;
-            mime->setData("application/x-r-audio-player-tracks", mimeDataForIds(ids));
+            mime->setData("application/x-r-audio-player-queue-indexes", mimeDataForIds(indexes));
             auto* drag = new QDrag(this);
             drag->setMimeData(mime);
-            drag->exec(Qt::CopyAction);
+            drag->exec(Qt::MoveAction);
         }
     };
 
@@ -1006,7 +1260,13 @@ namespace
             timer.setInterval(qBound(1, refreshMs, 1000));
             timer.setTimerType(Qt::CoarseTimer);
             QObject::connect(&timer, &QTimer::timeout, this, [this] { tick(); });
-            timer.start();
+            updateTimerState();
+        }
+
+        void setVisible(bool visible) override
+        {
+            QWidget::setVisible(visible);
+            updateTimerState();
         }
 
         void setEngine(PlaybackEngine* value)
@@ -1030,6 +1290,18 @@ namespace
         }
 
     protected:
+        bool event(QEvent* event) override
+        {
+            const bool handled = QWidget::event(event);
+
+            if (event->type() == QEvent::Show || event->type() == QEvent::Hide || event->type() == QEvent::WindowStateChange)
+            {
+                updateTimerState();
+            }
+
+            return handled;
+        }
+
         void paintEvent(QPaintEvent*) override
         {
             QPainter painter(this);
@@ -1058,8 +1330,28 @@ namespace
         double slopeDbPerOctave = 4.5;
         QString weighting = QStringLiteral("none");
 
+        void updateTimerState()
+        {
+            const bool active = isVisible() && (!window() || window()->isVisible()) && engine && engine->state() == PlaybackEngine::State::Playing;
+
+            if (active && !timer.isActive())
+            {
+                timer.start();
+            }
+            else if (!active && timer.isActive())
+            {
+                timer.stop();
+            }
+        }
+
         void tick()
         {
+            if (!isVisible() || (window() && !window()->isVisible()) || !engine || engine->state() != PlaybackEngine::State::Playing)
+            {
+                updateTimerState();
+                return;
+            }
+
             const QVector<float> spectrum = engine ? engine->spectrumBands() : QVector<float>();
 
             if (!spectrum.isEmpty())
@@ -1099,6 +1391,374 @@ namespace
             update();
         }
     };
+
+    class TargetDialogBackgroundFilter final : public QObject
+    {
+    public:
+        TargetDialogBackgroundFilter(QWidget* host, const AppSettings& settings) : QObject(host), host(host), settings(settings)
+        {
+            load();
+        }
+
+    private:
+        QWidget* host = nullptr;
+        AppSettings settings;
+        QPixmap source;
+        QPixmap cached;
+        QMovie* movie = nullptr;
+        QSize lastSize;
+        qint64 lastSourceKey = 0;
+        qint64 lastRebuildMs = 0;
+        qint64 lastMovieFrameMs = 0;
+
+        bool activeHost() const
+        {
+            return host && host->isVisible() && (!host->window() || !host->window()->isMinimized());
+        }
+
+        void updateMovieRunning()
+        {
+            if (!movie)
+            {
+                return;
+            }
+
+            if (activeHost())
+            {
+                if (movie->state() != QMovie::Running)
+                {
+                    movie->start();
+                }
+            }
+            else if (movie->state() == QMovie::Running)
+            {
+                movie->setPaused(true);
+            }
+        }
+
+        void load()
+        {
+            const QString path = settings.backgroundImagePath;
+
+            if (path.isEmpty() || !QFileInfo::exists(path))
+            {
+                return;
+            }
+
+            const QString suffix = QFileInfo(path).suffix().toLower();
+
+            if (suffix == QStringLiteral("gif") || suffix == QStringLiteral("webp") || suffix == QStringLiteral("mng"))
+            {
+                movie = new QMovie(path, QByteArray(), this);
+                movie->setCacheMode(QMovie::CacheNone);
+
+                if (movie->isValid())
+                {
+                    QObject::connect(movie, &QMovie::frameChanged, this, [this] {
+                        if (!activeHost())
+                        {
+                            updateMovieRunning();
+                            return;
+                        }
+
+                        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+
+                        if (lastMovieFrameMs > 0 && now - lastMovieFrameMs < 66)
+                        {
+                            return;
+                        }
+
+                        QPixmap frame = movie->currentPixmap();
+
+                        if (frame.isNull() || frame.cacheKey() == lastSourceKey)
+                        {
+                            return;
+                        }
+
+                        lastMovieFrameMs = now;
+                        source = frame;
+                        rebuild();
+
+                        if (host)
+                        {
+                            host->update();
+                        }
+                    });
+
+                    movie->start();
+                    updateMovieRunning();
+                    source = movie->currentPixmap();
+                }
+                else
+                {
+                    movie->deleteLater();
+                    movie = nullptr;
+                }
+            }
+
+            if (source.isNull())
+            {
+                source = loadPixmapPreservingAlpha(path);
+            }
+
+            rebuild();
+        }
+
+        void rebuild()
+        {
+            if (!host || source.isNull())
+            {
+                cached = QPixmap();
+                return;
+            }
+
+            const qreal dpr = host->devicePixelRatioF();
+            const QSize targetPx(qMax(1, int(host->width() * dpr)), qMax(1, int(host->height() * dpr)));
+            const qint64 key = source.cacheKey();
+            const qint64 now = QDateTime::currentMSecsSinceEpoch();
+
+            if (movie && lastRebuildMs > 0 && now - lastRebuildMs < 66 && targetPx == lastSize)
+            {
+                return;
+            }
+
+            if (targetPx == lastSize && key == lastSourceKey)
+            {
+                return;
+            }
+
+            lastSize = targetPx;
+            lastSourceKey = key;
+            lastRebuildMs = now;
+
+            if (settings.fillBackground)
+            {
+                QPixmap scaled = normalizedPixmap(source).scaled(targetPx, Qt::KeepAspectRatioByExpanding, movie ? Qt::FastTransformation : Qt::SmoothTransformation);
+                const QRect crop((scaled.width() - targetPx.width()) / 2, (scaled.height() - targetPx.height()) / 2, targetPx.width(), targetPx.height());
+                cached = scaled.copy(crop);
+            }
+            else
+            {
+                cached = normalizedPixmap(source).scaled(targetPx, Qt::IgnoreAspectRatio, movie ? Qt::FastTransformation : Qt::SmoothTransformation);
+            }
+
+            const int blur = movie ? 0 : qMax(12, SkinManager::load(settings.skinName).backgroundBlurRadius);
+
+            if (blur > 0 && !cached.isNull())
+            {
+                cached = QPixmap::fromImage(boxBlurred(cached.toImage(), blur));
+            }
+
+            cached.setDevicePixelRatio(dpr);
+        }
+
+        bool eventFilter(QObject* object, QEvent* event) override
+        {
+            if (object != host)
+            {
+                return QObject::eventFilter(object, event);
+            }
+
+            if (event->type() == QEvent::Resize || event->type() == QEvent::Show || event->type() == QEvent::WindowStateChange || event->type() == QEvent::Hide)
+            {
+                updateMovieRunning();
+                lastSize = QSize();
+
+                if (activeHost())
+                {
+                    rebuild();
+                }
+            }
+            else if (event->type() == QEvent::Paint && !cached.isNull())
+            {
+                QPainter painter(host);
+                painter.drawPixmap(0, 0, cached);
+                const Skin skin = SkinManager::load(settings.skinName);
+                QColor dim(skin.panel);
+                dim.setAlpha(settings.backgroundImagePath.isEmpty() ? skin.panelOpacity : skin.backgroundPanelOpacity);
+                painter.fillRect(host->rect(), dim);
+                return true;
+            }
+
+            return QObject::eventFilter(object, event);
+
+        }
+    };
+
+    class SecretDeveloperOverlay : public QWidget
+    {
+    public:
+        explicit SecretDeveloperOverlay(QWidget* target) : QWidget(target), host(target)
+        {
+            setAttribute(Qt::WA_TransparentForMouseEvents, true);
+            setAttribute(Qt::WA_NoSystemBackground, true);
+            setAttribute(Qt::WA_TranslucentBackground, true);
+            setMouseTracking(true);
+            if (host)
+            {
+                setGeometry(host->rect());
+                host->installEventFilter(this);
+            }
+            qApp->installEventFilter(this);
+            refreshTimer.setInterval(980);
+            connect(&refreshTimer, &QTimer::timeout, this, [this]
+            {
+                ++frame;
+                update();
+            });
+            refreshTimer.start();
+            raise();
+            show();
+        }
+
+        ~SecretDeveloperOverlay() override
+        {
+            qApp->removeEventFilter(this);
+            if (host)
+            {
+                host->removeEventFilter(this);
+            }
+        }
+
+    protected:
+        bool eventFilter(QObject* object, QEvent* event) override
+        {
+            if (object == host && event->type() == QEvent::Resize && host)
+            {
+                setGeometry(host->rect());
+                raise();
+                update();
+            }
+            else if ((event->type() == QEvent::MouseMove || event->type() == QEvent::MouseButtonPress || event->type() == QEvent::MouseButtonRelease) && host)
+            {
+                auto* mouse = static_cast<QMouseEvent*>(event);
+                pointer = mapFromGlobal(mouse->globalPosition().toPoint());
+                pointerTrail.enqueue(pointer);
+                while (pointerTrail.size() > 18)
+                {
+                    pointerTrail.dequeue();
+                }
+                update();
+            }
+            return QWidget::eventFilter(object, event);
+        }
+
+        void paintEvent(QPaintEvent*) override
+        {
+            if (!host)
+            {
+                return;
+            }
+
+            QPainter painter(this);
+            painter.setRenderHint(QPainter::Antialiasing, false);
+            const int w = width();
+            const int h = height();
+            const QVector<QColor> colors{
+                QColor(255, 0, 255, 170),
+                QColor(0, 255, 255, 160),
+                QColor(255, 255, 0, 150),
+                QColor(0, 255, 0, 145),
+                QColor(255, 80, 0, 145)
+            };
+
+            painter.setPen(QPen(QColor(80, 255, 80, 80), 1, Qt::DashLine));
+            for (int x = int(frame % 24); x < w; x += 24)
+            {
+                painter.drawLine(x, 0, x, h);
+            }
+            for (int y = int((frame * 2) % 24); y < h; y += 24)
+            {
+                painter.drawLine(0, y, w, y);
+            }
+
+            const QList<QWidget*> widgets = host->findChildren<QWidget*>();
+            for (int i = 0; i < widgets.size(); ++i)
+            {
+                QWidget* widget = widgets.at(i);
+                if (!widget || widget == this || !widget->isVisible() || widget->property("secretIgnored").toBool())
+                {
+                    continue;
+                }
+                const QPoint topLeft = widget->mapTo(host, QPoint(0, 0));
+                QRect rect(topLeft, widget->size());
+                if (!rect.intersects(this->rect()))
+                {
+                    continue;
+                }
+                QColor color = colors.at(i % colors.size());
+                painter.setPen(QPen(color, 1 + (i % 3), i % 2 ? Qt::DashLine : Qt::SolidLine));
+                painter.drawRect(rect.adjusted(0, 0, -1, -1));
+                if (i % 5 == 0)
+                {
+                    QColor fill = color;
+                    fill.setAlpha(22 + int((frame + i) % 35));
+                    painter.fillRect(rect.adjusted(2, 2, -2, -2), fill);
+                }
+                if (i % 7 == 0 && rect.width() > 34 && rect.height() > 18)
+                {
+                    painter.setPen(QPen(color, 1));
+                    painter.drawLine(rect.left(), rect.center().y(), rect.right(), rect.center().y());
+                    painter.drawLine(rect.center().x(), rect.top(), rect.center().x(), rect.bottom());
+                }
+                if (i % 11 == 0 && rect.width() > 64 && rect.height() > 22)
+                {
+                    const QString name = widget->objectName().isEmpty() ? QString::fromLatin1(widget->metaObject()->className()) : widget->objectName();
+                    QFont font = painter.font();
+                    font.setPointSize(7);
+                    font.setBold(true);
+                    painter.setFont(font);
+                    painter.setPen(color.lighter(130));
+                    painter.drawText(rect.adjusted(3, 2, -3, -2), Qt::AlignLeft | Qt::AlignTop, name.left(28));
+                }
+            }
+
+            for (int i = 0; i < 12; ++i)
+            {
+                const int barH = 4 + ((i + int(frame)) % 13);
+                const int x = 12 + i * qMax(16, w / 16);
+                const int y = 4 + ((i * 17 + int(frame) * 3) % qMax(20, h / 5));
+                QColor color = colors.at(i % colors.size());
+                color.setAlpha(120);
+                painter.fillRect(QRect(x, y, qMax(8, w / 40), barH), color);
+            }
+
+            painter.setPen(QPen(QColor(255, 255, 255, 190), 1));
+            for (int i = 0; i < pointerTrail.size(); ++i)
+            {
+                QColor color(255, 255, 255, 50 + i * 10);
+                painter.setPen(QPen(color, 1 + (i % 4)));
+                painter.drawEllipse(pointerTrail.at(i), 5 + i, 5 + i);
+            }
+
+            if (!pointer.isNull())
+            {
+                painter.setPen(QPen(QColor(255, 255, 255, 210), 1));
+                painter.drawLine(pointer.x(), 0, pointer.x(), h);
+                painter.drawLine(0, pointer.y(), w, pointer.y());
+                painter.drawEllipse(pointer, 18, 18);
+            }
+
+            QFont hudFont = painter.font();
+            hudFont.setPointSize(8);
+            hudFont.setBold(true);
+            painter.setFont(hudFont);
+            painter.setPen(QColor(0, 0, 0, 220));
+            painter.fillRect(QRect(7, 7, 292, 82), QColor(255, 255, 0, 150));
+            painter.drawText(QRect(13, 10, 280, 18), QStringLiteral("show taps | pointer location | layout bounds"));
+            painter.drawText(QRect(13, 30, 280, 18), QStringLiteral("strict mode | gpu bars | overdraw debug"));
+            painter.drawText(QRect(13, 50, 280, 18), QStringLiteral("x:%1 y:%2 frame:%3").arg(pointer.x()).arg(pointer.y()).arg(frame));
+            painter.drawText(QRect(13, 70, 280, 18), QStringLiteral("debugging debugging itself"));
+        }
+
+    private:
+        QWidget* host = nullptr;
+        QTimer refreshTimer;
+        quint64 frame = 0;
+        QPoint pointer;
+        QQueue<QPoint> pointerTrail;
+    };
+
 }
 
 MainWindow::MainWindow(AppSettings* settings, QWidget* parent) : QMainWindow(parent), settings(settings)
@@ -1111,23 +1771,392 @@ MainWindow::MainWindow(AppSettings* settings, QWidget* parent) : QMainWindow(par
     player.setDspSettings(settings->dsp);
     player.setOutputConfig(settings->outputDeviceName, settings->outputSampleRate, settings->outputChannels);
     player.setQueuePlaybackEnabled(settings->autoplay);
+    discordPresence = new DiscordRichPresence(this);
+    discordPresence->setEnabled(settings->discordRichPresence);
+    const QStringList declinedLyrics = QSettings().value(QStringLiteral("lyrics/declinedBuildTracks")).toStringList();
+    for (const QString& key : declinedLyrics)
+    {
+        if (!key.isEmpty())
+        {
+            declinedLyricsBuildTrackKeys.insert(key);
+        }
+    }
     buildUi();
     connectUi();
     applySkinAndBackground();
+    refreshCurrentTrackPresentation();
+    refreshNowPlayingBalance();
 
-    if (settings->folders.isEmpty())
+    if (QCoreApplication::arguments().contains(QStringLiteral("--secret-gui")))
     {
-        QTimer::singleShot(0, this, &MainWindow::openSettings);
+        applySecretMutilation();
     }
-    else if (settings->scanOnStart)
+
+    if (nowPlayingContainer && nowPlayingContainer->layout())
     {
-        QTimer::singleShot(0, this, &MainWindow::scanLibrary);
+        nowPlayingContainer->layout()->activate();
+    }
+
+    if (nowPlayingContainer)
+    {
+        nowPlayingContainer->updateGeometry();
+        nowPlayingContainer->update();
+    }
+
+    if (this->settings->folders.isEmpty())
+    {
+        QTimer::singleShot(0, this, [this] { openSettings(); });
+    }
+    else if (this->settings->scanOnStart)
+    {
+        scanLibrary();
     }
 
     initDriveWatcher();
-#if defined(Q_OS_WIN)
     QTimer::singleShot(1600, this, &MainWindow::checkForUpdates);
-#endif
+}
+
+void MainWindow::applySecretMutilation()
+{
+    setProperty("secretMutilated", true);
+    const QString mutilationStyle = QStringLiteral(R"(
+QWidget {
+    font-style: italic;
+    letter-spacing: 2px;
+}
+QLineEdit, QComboBox, QPushButton, QToolButton, QTreeWidget, QListWidget, QTabWidget::pane, QPlainTextEdit, QScrollArea, QFrame {
+    border-width: 5px;
+    border-style: dashed;
+    padding: 8px;
+    margin: 2px;
+}
+QTreeView::item, QListView::item {
+    padding: 13px;
+    margin: 5px;
+}
+QHeaderView::section {
+    padding: 11px;
+    margin: 3px;
+}
+QSplitter::handle {
+    width: 31px;
+    height: 31px;
+}
+QSlider::groove:horizontal {
+    height: 24px;
+}
+QSlider::handle:horizontal {
+    width: 46px;
+    margin: -14px 0;
+}
+QScrollBar:vertical, QScrollBar:horizontal {
+    width: 28px;
+    height: 28px;
+}
+QWidget[secretDevEnabled="true"] {
+    selection-background-color: rgba(255, 255, 0, 190);
+    selection-color: rgba(0, 0, 0, 255);
+}
+QWidget[secretDevPhase="0"] {
+    background-color: rgba(255, 0, 255, 16);
+}
+QWidget[secretDevPhase="1"] {
+    background-color: rgba(0, 255, 255, 16);
+}
+QWidget[secretDevPhase="2"] {
+    background-color: rgba(255, 255, 0, 18);
+}
+QWidget:focus {
+    border-style: double;
+    border-width: 8px;
+}
+QProgressBar::chunk {
+    margin: 3px;
+}
+QTabBar::tab {
+    min-width: 24px;
+    max-width: 220px;
+    padding: 14px;
+}
+)");
+    setStyleSheet(styleSheet() + mutilationStyle);
+    auto* developerOverlay = new SecretDeveloperOverlay(this);
+    developerOverlay->setObjectName(QStringLiteral("secretDeveloperOverlay"));
+    developerOverlay->setProperty("secretIgnored", true);
+
+    auto mutilateText = [](const QString& text) {
+        QString source = text.simplified();
+        if (source.isEmpty())
+        {
+            return text;
+        }
+
+        if (source.size() > 90)
+        {
+            source = source.left(90);
+        }
+
+        QString out;
+        out.reserve(source.size() * 3);
+        for (int i = 0; i < source.size(); ++i)
+        {
+            const QChar ch = source.at(i);
+            if (i % 9 == 0)
+            {
+                out += QStringLiteral("/");
+            }
+            if (i % 2 == 0)
+            {
+                out += ch.toUpper();
+            }
+            else
+            {
+                out += ch.toLower();
+            }
+            if (i % 4 == 1)
+            {
+                out += QStringLiteral(" ");
+            }
+            if (i % 7 == 3)
+            {
+                out += QStringLiteral("?");
+            }
+            if (i % 11 == 5)
+            {
+                out += QStringLiteral("\\");
+            }
+        }
+        return out;
+    };
+
+    auto distortItems = [mutilateText](QTreeWidget* tree) {
+        if (!tree)
+        {
+            return;
+        }
+
+        const auto distort = [&](QTreeWidgetItem* item, const auto& distortRef) -> void {
+            if (!item)
+            {
+                return;
+            }
+
+            for (int c = 0; c < item->columnCount(); ++c)
+            {
+                const QString text = item->text(c);
+                if (!text.isEmpty() && text.size() < 120 && !item->data(c, Qt::UserRole + 77).toBool())
+                {
+                    item->setData(c, Qt::UserRole + 77, true);
+                    item->setText(c, mutilateText(text));
+                }
+            }
+
+            for (int i = 0; i < item->childCount(); ++i)
+            {
+                distortRef(item->child(i), distortRef);
+            }
+        };
+
+        for (int i = 0; i < tree->topLevelItemCount(); ++i)
+        {
+            distort(tree->topLevelItem(i), distort);
+        }
+    };
+
+    auto distortWidgets = [this, mutilateText, distortItems] {
+        const QList<QWidget*> widgets = findChildren<QWidget*>();
+        for (int i = 0; i < widgets.size(); ++i)
+        {
+            QWidget* widget = widgets.at(i);
+            if (!widget || widget == this || widget->property("secretIgnored").toBool())
+            {
+                continue;
+            }
+
+            widget->setProperty("secretDevEnabled", true);
+            widget->setProperty("secretDevPhase", QString::number((i + int(QRandomGenerator::global()->bounded(3))) % 3));
+            widget->setMouseTracking(true);
+            widget->setToolTip(QStringLiteral("%1 | %2x%3 | %4,%5").arg(QString::fromLatin1(widget->metaObject()->className())).arg(widget->width()).arg(widget->height()).arg(widget->x()).arg(widget->y()));
+            widget->setLayoutDirection(i % 3 == 0 ? Qt::RightToLeft : Qt::LeftToRight);
+            widget->style()->unpolish(widget);
+            widget->style()->polish(widget);
+            QFont font = widget->font();
+            const int pointSize = font.pointSize() > 0 ? font.pointSize() : 10;
+            font.setPointSize(qBound(5, pointSize + int(QRandomGenerator::global()->bounded(9)) - 4, 26));
+            font.setItalic(true);
+            font.setBold(i % 4 == 0);
+            font.setStretch(qBound(50, 75 + int(QRandomGenerator::global()->bounded(90)), 200));
+            font.setLetterSpacing(QFont::PercentageSpacing, 80.0 + double(QRandomGenerator::global()->bounded(95)));
+            widget->setFont(font);
+            widget->setContentsMargins(int(QRandomGenerator::global()->bounded(18)), int(QRandomGenerator::global()->bounded(18)), int(QRandomGenerator::global()->bounded(18)), int(QRandomGenerator::global()->bounded(18)));
+
+            if (auto* layout = widget->layout())
+            {
+                layout->setSpacing(int(QRandomGenerator::global()->bounded(24)) - 4);
+                layout->setContentsMargins(int(QRandomGenerator::global()->bounded(20)), int(QRandomGenerator::global()->bounded(20)), int(QRandomGenerator::global()->bounded(20)), int(QRandomGenerator::global()->bounded(20)));
+            }
+
+            if (auto* label = qobject_cast<QLabel*>(widget))
+            {
+                if (!label->text().isEmpty() && !label->property("secretMutilatedText").toBool())
+                {
+                    label->setProperty("secretMutilatedText", true);
+                    label->setText(mutilateText(label->text()));
+                    label->setWordWrap(true);
+                }
+                label->setAlignment(static_cast<Qt::Alignment>((i % 2 ? Qt::AlignRight : Qt::AlignLeft) | (i % 3 ? Qt::AlignBottom : Qt::AlignTop)));
+            }
+
+            if (auto* button = qobject_cast<QAbstractButton*>(widget))
+            {
+                if (!button->text().isEmpty() && !button->property("secretMutilatedText").toBool())
+                {
+                    button->setProperty("secretMutilatedText", true);
+                    button->setText(mutilateText(button->text()));
+                }
+            }
+
+            if (auto* edit = qobject_cast<QLineEdit*>(widget))
+            {
+                if (!edit->placeholderText().isEmpty() && !edit->property("secretMutilatedPlaceholder").toBool())
+                {
+                    edit->setProperty("secretMutilatedPlaceholder", true);
+                    edit->setPlaceholderText(mutilateText(edit->placeholderText()));
+                }
+                edit->setAlignment(i % 2 ? Qt::AlignRight : Qt::AlignCenter);
+            }
+
+            if (auto* tree = qobject_cast<QTreeWidget*>(widget))
+            {
+                tree->setIndentation(6 + int(QRandomGenerator::global()->bounded(34)));
+                tree->setUniformRowHeights(false);
+                tree->header()->setStretchLastSection(i % 2 == 0);
+                tree->setAlternatingRowColors(true);
+                tree->setAllColumnsShowFocus(true);
+                tree->setRootIsDecorated(i % 2 == 0);
+                tree->setTextElideMode(i % 2 ? Qt::ElideLeft : Qt::ElideMiddle);
+                distortItems(tree);
+            }
+
+            if (auto* list = qobject_cast<QListWidget*>(widget))
+            {
+                for (int r = 0; r < list->count(); ++r)
+                {
+                    QListWidgetItem* item = list->item(r);
+                    if (item && !item->data(Qt::UserRole + 77).toBool())
+                    {
+                        item->setData(Qt::UserRole + 77, true);
+                        item->setText(mutilateText(item->text()));
+                    }
+                }
+            }
+
+            if (auto* combo = qobject_cast<QComboBox*>(widget))
+            {
+                combo->setMinimumContentsLength(2 + int(QRandomGenerator::global()->bounded(30)));
+                combo->view()->setTextElideMode(i % 2 ? Qt::ElideLeft : Qt::ElideMiddle);
+                combo->setEditable(i % 5 == 0);
+                if (combo->lineEdit())
+                {
+                    combo->lineEdit()->setReadOnly(true);
+                }
+            }
+
+            if (auto* slider = qobject_cast<QSlider*>(widget))
+            {
+                slider->setInvertedAppearance(i % 2 == 0);
+                slider->setTickPosition(i % 3 == 0 ? QSlider::TicksAbove : QSlider::TicksBelow);
+                slider->setTickInterval(qMax(1, (slider->maximum() - slider->minimum()) / qMax(2, 3 + int(QRandomGenerator::global()->bounded(10)))));
+                slider->setTracking(true);
+                slider->setPageStep(qMax(1, slider->pageStep() + int(QRandomGenerator::global()->bounded(5))));
+            }
+
+            if (auto* scroll = qobject_cast<QAbstractScrollArea*>(widget))
+            {
+                scroll->viewport()->setContentsMargins(int(QRandomGenerator::global()->bounded(16)), int(QRandomGenerator::global()->bounded(16)), int(QRandomGenerator::global()->bounded(16)), int(QRandomGenerator::global()->bounded(16)));
+                scroll->setFrameShape(i % 2 ? QFrame::NoFrame : QFrame::Box);
+                scroll->setVerticalScrollBarPolicy(i % 3 == 0 ? Qt::ScrollBarAlwaysOn : Qt::ScrollBarAsNeeded);
+                scroll->setHorizontalScrollBarPolicy(i % 4 == 0 ? Qt::ScrollBarAlwaysOn : Qt::ScrollBarAsNeeded);
+            }
+
+            if (auto* tabs = qobject_cast<QTabWidget*>(widget))
+            {
+                tabs->setTabPosition(i % 2 ? QTabWidget::South : QTabWidget::North);
+                tabs->setTabShape(i % 3 ? QTabWidget::Triangular : QTabWidget::Rounded);
+                tabs->setDocumentMode(i % 2 == 0);
+            }
+
+            if (auto* spin = qobject_cast<QAbstractSpinBox*>(widget))
+            {
+                spin->setButtonSymbols(i % 2 ? QAbstractSpinBox::PlusMinus : QAbstractSpinBox::UpDownArrows);
+                spin->setAlignment(i % 2 ? Qt::AlignRight : Qt::AlignCenter);
+            }
+
+            if (auto* progress = qobject_cast<QProgressBar*>(widget))
+            {
+                progress->setTextVisible(true);
+                progress->setInvertedAppearance(i % 2 == 0);
+                progress->setFormat(QStringLiteral("%p% / dev / %v:%m"));
+            }
+
+            const QPoint pos = widget->pos();
+            widget->move(pos.x() + int(QRandomGenerator::global()->bounded(17)) - 8, pos.y() + int(QRandomGenerator::global()->bounded(17)) - 8);
+            widget->resize(qMax(8, widget->width() + int(QRandomGenerator::global()->bounded(31)) - 15), qMax(8, widget->height() + int(QRandomGenerator::global()->bounded(31)) - 15));
+        }
+
+        if (librarySplitter)
+        {
+            const int w = qMax(1, librarySplitter->width());
+            librarySplitter->setSizes(QList<int>{ qMax(40, w / 9), qMax(40, w / 2 + int(QRandomGenerator::global()->bounded(qMax(1, w / 5)))), qMax(40, w / 4) });
+        }
+
+        if (trackToolsSplitter)
+        {
+            const int w = qMax(1, trackToolsSplitter->width());
+            trackToolsSplitter->setSizes(QList<int>{ qMax(40, w / 6), qMax(40, w / 2 + int(QRandomGenerator::global()->bounded(qMax(1, w / 4)))) });
+        }
+
+        if (albums)
+        {
+            albums->setSpacing(int(QRandomGenerator::global()->bounded(18)));
+            albums->setGridSize(QSize(qMax(40, albums->width() - int(QRandomGenerator::global()->bounded(80))), 24 + int(QRandomGenerator::global()->bounded(90))));
+        }
+
+        if (tracks)
+        {
+            tracks->setIndentation(2 + int(QRandomGenerator::global()->bounded(60)));
+        }
+
+        setWindowTitle(QStringLiteral("r audio player????????"));
+    };
+
+    distortWidgets();
+    auto* timer = new QTimer(this);
+    connect(timer, &QTimer::timeout, this, distortWidgets);
+    timer->start(780);
+    auto* strictTimer = new QTimer(this);
+    connect(strictTimer, &QTimer::timeout, this, [this, developerOverlay]
+    {
+        if (developerOverlay)
+        {
+            developerOverlay->raise();
+            developerOverlay->update();
+        }
+        const QList<QWidget*> widgets = findChildren<QWidget*>();
+        for (int i = 0; i < widgets.size(); i += 3 + int(QRandomGenerator::global()->bounded(5)))
+        {
+            QWidget* widget = widgets.at(i);
+            if (!widget || widget->property("secretIgnored").toBool())
+            {
+                continue;
+            }
+            widget->setProperty("secretDevPhase", QString::number(int(QRandomGenerator::global()->bounded(3))));
+            widget->style()->unpolish(widget);
+            widget->style()->polish(widget);
+            widget->update();
+        }
+    });
+    strictTimer->start(1130);
 }
 
 void MainWindow::buildUi()
@@ -1167,6 +2196,7 @@ void MainWindow::buildUi()
         QStringLiteral("reverse alphabetical"),
         QStringLiteral("release date"),
         QStringLiteral("reverse release date"),
+        QStringLiteral("cd"),
         QStringLiteral("absolute incomprehension")
     });
     albumSort->setCurrentText(settings->albumSortMode);
@@ -1181,13 +2211,19 @@ void MainWindow::buildUi()
     albums = new PlaylistAlbumListWidget(albumHost);
     albums->setObjectName(QStringLiteral("albums"));
     albums->setUniformItemSizes(false);
+    albums->setSpacing(0);
+    albums->setContentsMargins(0, 0, 0, 0);
     albumHost->installEventFilter(this);
     albums->installEventFilter(this);
     albums->viewport()->installEventFilter(this);
     QObject::connect(albums->verticalScrollBar(), &QScrollBar::valueChanged, this, [this] {
-        if (albumSort && albumSort->currentText() == QStringLiteral("absolute incomprehension"))
+        if (!property("visibleAlbumIconRefreshQueued").toBool())
         {
-            QTimer::singleShot(0, this, [this] { refreshAbsoluteAlbumDownloadButtons(); });
+            setProperty("visibleAlbumIconRefreshQueued", true);
+            QTimer::singleShot(0, this, [this] {
+                setProperty("visibleAlbumIconRefreshQueued", false);
+                refreshVisibleAlbumIcons();
+            });
         }
     });
     albums->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
@@ -1223,6 +2259,7 @@ void MainWindow::buildUi()
     tracks->header()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
     tracks->header()->setSectionResizeMode(3, QHeaderView::Fixed);
     tracks->setRootIsDecorated(false);
+    tracks->setIndentation(0);
     tracks->setAlternatingRowColors(false);
     tracks->setSelectionMode(QAbstractItemView::ExtendedSelection);
     tracks->setDragEnabled(true);
@@ -1236,7 +2273,7 @@ void MainWindow::buildUi()
     tracks->header()->setHighlightSections(false);
     tracks->headerItem()->setTextAlignment(0, Qt::AlignLeft | Qt::AlignVCenter);
     tracks->headerItem()->setTextAlignment(1, Qt::AlignLeft | Qt::AlignVCenter);
-    tracks->headerItem()->setTextAlignment(2, Qt::AlignLeft | Qt::AlignVCenter);
+    tracks->headerItem()->setTextAlignment(2, Qt::AlignRight | Qt::AlignVCenter);
     tracks->headerItem()->setTextAlignment(3, Qt::AlignLeft | Qt::AlignVCenter);
 
     toolsTabs = new QTabWidget(trackToolsSplitter);
@@ -1279,19 +2316,28 @@ void MainWindow::buildUi()
     queueButtons->addWidget(queueDedupeButton);
     queueButtons->addWidget(queueClearButton);
     queueButtons->addStretch(1);
-    queue = new QTreeWidget(queuePage);
+    queue = new QueueTreeWidget(queuePage);
     queue->setObjectName(QStringLiteral("queue"));
-    queue->setColumnCount(3);
-    queue->setHeaderLabels({ QStringLiteral("queue"), QStringLiteral("length"), QStringLiteral("") });
+    queue->setColumnCount(4);
+    queue->setHeaderLabels({ QStringLiteral("#"), QStringLiteral("title - artist(s)"), QStringLiteral("duration"), QStringLiteral("") });
     queue->setHeaderHidden(true);
     queue->header()->setStretchLastSection(false);
-    queue->header()->setSectionResizeMode(0, QHeaderView::Stretch);
-    queue->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
-    queue->header()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+    queue->header()->setSectionResizeMode(0, QHeaderView::Fixed);
+    queue->header()->setSectionResizeMode(1, QHeaderView::Stretch);
+    queue->header()->setSectionResizeMode(2, QHeaderView::Fixed);
+    queue->header()->setSectionResizeMode(3, QHeaderView::Fixed);
     queue->setRootIsDecorated(false);
+    queue->setIndentation(0);
     queue->setUniformRowHeights(false);
     queue->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     queue->setTextElideMode(Qt::ElideRight);
+    queue->setDragEnabled(true);
+    queue->setAcceptDrops(true);
+    queue->setDragDropMode(QAbstractItemView::DragDrop);
+    queue->setDefaultDropAction(Qt::CopyAction);
+    queue->setDropIndicatorShown(true);
+    queue->viewport()->setAcceptDrops(true);
+    queue->viewport()->installEventFilter(this);
     queueLayout->addLayout(queueButtons);
     queueLayout->addWidget(queue, 1);
 
@@ -1304,7 +2350,7 @@ void MainWindow::buildUi()
     dspScroll->setObjectName(QStringLiteral("dspScroll"));
     dspScroll->setWidgetResizable(true);
     dspScroll->setFrameShape(QFrame::NoFrame);
-    dspScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    dspScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     dsp = new DspPanel(dspScroll);
     dsp->setObjectName(QStringLiteral("dsp"));
     dsp->setSettings(settings->dsp);
@@ -1333,21 +2379,27 @@ void MainWindow::buildUi()
     playlistButtons->addWidget(savePlaylistButton);
     playlistButtons->addWidget(loadPlaylistButton);
     playlistButtons->addWidget(deletePlaylistButton);
-    playlistTracks = new QTreeWidget(playlistPage);
+    playlistTracks = new PlaylistTrackTreeWidget(playlistPage);
     playlistTracks->setObjectName(QStringLiteral("playlistTracks"));
-    playlistTracks->setColumnCount(2);
-    playlistTracks->setHeaderLabels({ QStringLiteral("track"), QStringLiteral("length") });
+    playlistTracks->setColumnCount(4);
+    playlistTracks->setHeaderLabels({ QStringLiteral("#"), QStringLiteral("title - artist(s)"), QStringLiteral("duration"), QStringLiteral("") });
     playlistTracks->setHeaderHidden(true);
     playlistTracks->header()->setStretchLastSection(false);
-    playlistTracks->header()->setSectionResizeMode(0, QHeaderView::Stretch);
-    playlistTracks->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    playlistTracks->header()->setSectionResizeMode(0, QHeaderView::Fixed);
+    playlistTracks->header()->setSectionResizeMode(1, QHeaderView::Stretch);
+    playlistTracks->header()->setSectionResizeMode(2, QHeaderView::Fixed);
+    playlistTracks->header()->setSectionResizeMode(3, QHeaderView::Fixed);
     playlistTracks->setRootIsDecorated(false);
+    playlistTracks->setIndentation(0);
     playlistTracks->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    playlistTracks->setDragEnabled(true);
     playlistTracks->setAcceptDrops(true);
-    playlistTracks->setDefaultDropAction(Qt::CopyAction);
+    playlistTracks->setDragDropMode(QAbstractItemView::DragDrop);
+    playlistTracks->setDefaultDropAction(Qt::MoveAction);
     playlistTracks->setDropIndicatorShown(true);
     playlistTracks->viewport()->setAcceptDrops(true);
     playlistTracks->viewport()->installEventFilter(this);
+    static_cast<PlaylistTrackTreeWidget*>(playlistTracks)->setHintText(QStringLiteral("drag here"));
     playlistLayout->addLayout(playlistButtons);
     playlistLayout->addWidget(playlistTracks, 1);
 
@@ -1358,54 +2410,105 @@ void MainWindow::buildUi()
     historyLayout->setSpacing(6);
     history = new QTreeWidget(historyPage);
     history->setObjectName(QStringLiteral("history"));
-    history->setColumnCount(2);
-    history->setHeaderLabels({ QStringLiteral("track"), QStringLiteral("length") });
+    history->setColumnCount(4);
+    history->setHeaderLabels({ QStringLiteral("#"), QStringLiteral("title - artist(s)"), QStringLiteral("duration"), QStringLiteral("") });
     history->setHeaderHidden(true);
     history->header()->setStretchLastSection(false);
-    history->header()->setSectionResizeMode(0, QHeaderView::Stretch);
-    history->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    history->header()->setSectionResizeMode(0, QHeaderView::Fixed);
+    history->header()->setSectionResizeMode(1, QHeaderView::Stretch);
+    history->header()->setSectionResizeMode(2, QHeaderView::Fixed);
+    history->header()->setSectionResizeMode(3, QHeaderView::Fixed);
     history->setRootIsDecorated(false);
+    history->setIndentation(0);
     history->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     historyLayout->addWidget(history, 1);
 
-    auto* vibePage = new QWidget(toolsTabs);
-    vibePage->setObjectName(QStringLiteral("toolPage"));
-    auto* vibeLayout = new QVBoxLayout(vibePage);
-    vibeLayout->setContentsMargins(0, 0, 0, 0);
-    vibeLayout->setSpacing(6);
-    auto* vibeButtons = new QHBoxLayout;
-    vibeButtons->setSpacing(6);
-    vibeRerollButton = button(QStringLiteral("reroll"), vibePage);
-    vibeRerollCount = new QSpinBox(vibePage);
-    vibeRerollCount->setObjectName(QStringLiteral("vibeRerollCount"));
-    vibeRerollCount->setRange(1, 999);
-    vibeRerollCount->setValue(12);
-    vibeRerollCount->setButtonSymbols(QAbstractSpinBox::NoButtons);
-    vibeRerollCount->setMinimumWidth(34);
-    vibeRerollCount->setMaximumWidth(46);
-    vibeRerollCount->setFixedHeight(vibeRerollButton->minimumHeight());
-    vibeButtons->addWidget(vibeRerollButton);
-    vibeButtons->addWidget(vibeRerollCount);
-    vibeButtons->addStretch(1);
-    vibe = new QTreeWidget(vibePage);
-    vibe->setObjectName(QStringLiteral("vibe"));
-    vibe->setColumnCount(2);
-    vibe->setHeaderLabels({ QStringLiteral("track"), QStringLiteral("length") });
-    vibe->setHeaderHidden(true);
-    vibe->header()->setStretchLastSection(false);
-    vibe->header()->setSectionResizeMode(0, QHeaderView::Stretch);
-    vibe->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
-    vibe->setRootIsDecorated(false);
-    vibe->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    vibeLayout->addLayout(vibeButtons);
-    vibeLayout->addWidget(vibe, 1);
+    miscPageWidget = new QWidget(toolsTabs);
+    auto* miscPage = miscPageWidget;
+    miscPage->setObjectName(QStringLiteral("toolPage"));
+    auto* miscLayout = new QVBoxLayout(miscPage);
+    miscLayout->setContentsMargins(0, 0, 0, 0);
+    miscLayout->setSpacing(0);
+    auto* miscTabs = new QTabWidget(miscPage);
+    miscTabs->setObjectName(QStringLiteral("miscTabs"));
+    miscTabs->setDocumentMode(true);
+    miscTabs->setUsesScrollButtons(true);
+    miscTabs->tabBar()->setExpanding(false);
+    miscTabs->tabBar()->setDrawBase(false);
+    miscTabs->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
 
-    auto* infoPage = new QWidget(toolsTabs);
+    auto makeMiscPanel = [this](QWidget* parent, const QString&, const QStringList& actions, const QString&, const QVector<std::function<void()>>& handlers) {
+        auto* panel = new QWidget(parent);
+        panel->setObjectName(QStringLiteral("toolSubPanel"));
+        panel->setMinimumWidth(0);
+        panel->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+        auto* layout = new QVBoxLayout(panel);
+        layout->setContentsMargins(0, 0, 0, 0);
+        layout->setSpacing(6);
+        auto* scroll = new QScrollArea(panel);
+        scroll->setObjectName(QStringLiteral("miscToolsScroll"));
+        scroll->setWidgetResizable(true);
+        scroll->setFrameShape(QFrame::NoFrame);
+        scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        scroll->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+        scroll->installEventFilter(this);
+        scroll->viewport()->installEventFilter(this);
+        auto* buttons = new QWidget(scroll);
+        buttons->setObjectName(QStringLiteral("toolSubPanelButtons"));
+        buttons->installEventFilter(this);
+        buttons->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
+        auto* buttonLayout = new QGridLayout(buttons);
+        buttonLayout->setContentsMargins(0, 0, 0, 0);
+        buttonLayout->setSpacing(8);
+
+        for (int i = 0; i < actions.size(); ++i)
+        {
+            auto* item = button(actions[i], buttons);
+            item->setObjectName(QStringLiteral("miscToolButton"));
+            item->setMinimumHeight(40);
+            item->setMinimumWidth(0);
+            item->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+            item->installEventFilter(this);
+            if (i < handlers.size())
+            {
+                const std::function<void()> handler = handlers[i];
+                QObject::connect(item, &QPushButton::clicked, this, [handler] { handler(); });
+            }
+            buttonLayout->addWidget(item, i, 0);
+        }
+
+        buttonLayout->setRowStretch(actions.size(), 1);
+        scroll->setWidget(buttons);
+        layout->addWidget(scroll, 1);
+        return panel;
+    };
+
+    miscTabs->addTab(makeMiscPanel(miscTabs, QStringLiteral("tagging"), QStringList{ QStringLiteral("edit tags"), QStringLiteral("fill missing tags"), QStringLiteral("rename from tags") }, QStringLiteral("write and repair tags for selected local tracks"), QVector<std::function<void()>>{ [this] { editSelectedTags(); }, [this] { fillMissingSelectedTags(); }, [this] { renameSelectedFilesFromTags(); } }), QStringLiteral("tagging"));
+    miscTabs->addTab(makeMiscPanel(miscTabs, QStringLiteral("cd"), QStringList{ QStringLiteral("rip cd"), QStringLiteral("lookup cd"), QStringLiteral("eject") }, QStringLiteral("rip with an installed cd tool, open disc lookup, or eject the first drive"), QVector<std::function<void()>>{ [this] { ripCd(); }, [this] { lookupCd(); }, [this] { ejectCd(); } }), QStringLiteral("cd"));
+    miscTabs->addTab(makeMiscPanel(miscTabs, QStringLiteral("files"), QStringList{ QStringLiteral("convert"), QStringLiteral("verify"), QStringLiteral("dedupe") }, QStringLiteral("convert selected files, verify decodes, and find likely duplicates"), QVector<std::function<void()>>{ [this] { convertSelectedFiles(); }, [this] { verifySelectedFiles(); }, [this] { findDuplicateTracks(); } }), QStringLiteral("files"));
+    QObject::connect(miscTabs, &QTabWidget::currentChanged, this, [this] {
+        QTimer::singleShot(0, this, &MainWindow::refreshAuxiliaryPanelLayout);
+    });
+    QTimer::singleShot(0, this, &MainWindow::refreshAuxiliaryPanelLayout);
+    QTimer::singleShot(50, this, &MainWindow::refreshAuxiliaryPanelLayout);
+    repolishTree(miscTabs);
+    miscLayout->addWidget(miscTabs, 1);
+
+    infoPageWidget = new QWidget(toolsTabs);
+    auto* infoPage = infoPageWidget;
     infoPage->setObjectName(QStringLiteral("toolPage"));
-    auto* infoLayout = new QVBoxLayout(infoPage);
+    auto* infoLayout = new QHBoxLayout(infoPage);
     infoLayout->setContentsMargins(0, 0, 0, 0);
     infoLayout->setSpacing(6);
-    auto* infoScroll = new QScrollArea(infoPage);
+
+    auto* filePanel = new QWidget(infoPage);
+    filePanel->setObjectName(QStringLiteral("toolSubPanel"));
+    auto* fileLayout = new QVBoxLayout(filePanel);
+    fileLayout->setContentsMargins(0, 0, 0, 0);
+    fileLayout->setSpacing(4);
+    auto* fileTitle = new QLabel(QStringLiteral("file"), filePanel);
+    fileTitle->setProperty("formSignifier", true);
+    auto* infoScroll = new QScrollArea(filePanel);
     infoScroll->setObjectName(QStringLiteral("infoScroll"));
     infoScroll->setWidgetResizable(true);
     infoScroll->setFrameShape(QFrame::NoFrame);
@@ -1417,14 +2520,52 @@ void MainWindow::buildUi()
     infoLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
     infoLabel->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::MinimumExpanding);
     infoScroll->setWidget(infoLabel);
-    infoLayout->addWidget(infoScroll, 1);
+    fileLayout->addWidget(fileTitle, 0);
+    fileLayout->addWidget(infoScroll, 1);
+
+    lyricsPanelWidget = new QWidget(infoPage);
+    auto* lyricsPanel = lyricsPanelWidget;
+    lyricsPanel->setObjectName(QStringLiteral("toolSubPanel"));
+    auto* lyricsLayout = new QVBoxLayout(lyricsPanel);
+    lyricsLayout->setContentsMargins(0, 0, 0, 0);
+    lyricsLayout->setSpacing(4);
+    auto* lyricsTitle = new QLabel(QStringLiteral("lyrics"), lyricsPanel);
+    lyricsTitle->setProperty("formSignifier", true);
+    lyricsScroll = new QScrollArea(lyricsPanel);
+    lyricsScroll->setObjectName(QStringLiteral("lyricsScroll"));
+    lyricsScroll->setWidgetResizable(true);
+    lyricsScroll->setFrameShape(QFrame::NoFrame);
+    lyricsLabel = new QLabel(QStringLiteral("nothing playing"), lyricsScroll);
+    lyricsLabel->setObjectName(QStringLiteral("lyricsLabel"));
+    lyricsLabel->setProperty("readable", true);
+    lyricsLabel->setWordWrap(true);
+    lyricsLabel->setAlignment(Qt::AlignTop | Qt::AlignHCenter);
+    lyricsLabel->setTextFormat(Qt::RichText);
+    lyricsLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    lyricsLabel->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::MinimumExpanding);
+    lyricsScroll->setWidget(lyricsLabel);
+    lyricsLayout->addWidget(lyricsTitle, 0);
+    lyricsLayout->addWidget(lyricsScroll, 1);
+
+    infoLayout->addWidget(lyricsPanel, 1);
+    infoLayout->addWidget(filePanel, 1);
 
     toolsTabs->addTab(queuePage, QStringLiteral("queue"));
     toolsTabs->addTab(playlistPage, QStringLiteral("playlists"));
     toolsTabs->addTab(dspPage, QStringLiteral("dsp"));
     toolsTabs->addTab(infoPage, QStringLiteral("info"));
     toolsTabs->addTab(historyPage, QStringLiteral("history"));
-    toolsTabs->addTab(vibePage, QStringLiteral("?"));
+    toolsTabs->addTab(miscPage, QStringLiteral("misc"));
+    QObject::connect(toolsTabs, &QTabWidget::currentChanged, this, [this] {
+        if (lyricsPanelActive())
+        {
+            startLyricsSyncForCurrentTrack();
+        }
+        else
+        {
+            cancelLyricsSync();
+        }
+    });
     trackToolsSplitter->addWidget(tracks);
     trackToolsSplitter->addWidget(toolsTabs);
     trackToolsSplitter->setStretchFactor(0, 3);
@@ -1473,7 +2614,7 @@ void MainWindow::buildUi()
     visual->setSlope(settings->visualizerSlopeDbPerOctave);
     visual->setWeighting(settings->visualizerWeighting);
     visualizer = visual;
-    visualizer->setVisible(settings->showVisualizer);
+    visualizer->setVisible(false);
     nowPlayingLayout->addWidget(nowPlayingBalance, 1);
     nowPlayingLayout->addWidget(cover, 0, Qt::AlignRight | Qt::AlignVCenter);
     nowPlayingLayout->addWidget(nowPlaying, 20);
@@ -1563,6 +2704,29 @@ void MainWindow::buildUi()
             fetchingOverlayLabel->setText(QStringLiteral("fetching %1").arg(QString(fetchingOverlayDots, QLatin1Char('.'))));
         }
     });
+    lyricsStatusTimer.setInterval(360);
+    lyricsStatusTimer.setTimerType(Qt::CoarseTimer);
+    QObject::connect(&lyricsStatusTimer, &QTimer::timeout, this, [this] {
+        lyricsStatusDots = (lyricsStatusDots % 3) + 1;
+        if (lyricsStatusElapsed.isValid())
+        {
+            const qint64 elapsed = qMax<qint64>(0, lyricsStatusElapsed.elapsed());
+            const qint64 estimate = qMax<qint64>(5000, lyricsStatusEstimateMs);
+            const double ratio = qMin(0.995, double(elapsed) / double(estimate));
+            lyricsStatusPercent = qBound(0, int(99.0 * (1.0 - std::pow(1.0 - ratio, 1.65))), 99);
+        }
+        else
+        {
+            lyricsStatusPercent = qMin(99, lyricsStatusPercent + qMax(1, 6 - lyricsStatusPercent / 20));
+        }
+        updateLyricsSyncStatusText();
+    });
+    lyricsBuildStatusTimer.setInterval(360);
+    lyricsBuildStatusTimer.setTimerType(Qt::CoarseTimer);
+    QObject::connect(&lyricsBuildStatusTimer, &QTimer::timeout, this, [this] {
+        lyricsBuildStatusDots = (lyricsBuildStatusDots % 3) + 1;
+        updateLyricsBuildStatusText();
+    });
 
     updateOverlay = new QWidget(root);
     updateOverlay->setObjectName(QStringLiteral("updateOverlay"));
@@ -1611,15 +2775,64 @@ void MainWindow::buildUi()
     updateYesButton = button(QStringLiteral("yes"), updateButtonRow);
     updateNoButton = button(QStringLiteral("no"), updateButtonRow);
     updateAskAgainButton = button(QStringLiteral("ask again next time"), updateButtonRow);
+    updateModeButton = button(QStringLiteral("use heuristic"), updateButtonRow);
+    updateModeButton->hide();
     updateButtonLayout->addWidget(updateYesButton);
     updateButtonLayout->addWidget(updateNoButton);
     updateButtonLayout->addWidget(updateAskAgainButton);
+    updateButtonLayout->addWidget(updateModeButton);
     updateButtonLayout->addStretch(1);
     updateCardLayout->addWidget(updateButtonRow);
     updateLayout->addWidget(updateCard, 0, Qt::AlignCenter);
     updateLayout->addStretch(1);
-    QObject::connect(updateYesButton, &QPushButton::clicked, this, &MainWindow::installPendingUpdate);
+    QObject::connect(updateYesButton, &QPushButton::clicked, this, [this] {
+        if (updateOverlay && updateOverlay->property("lyricsBuildPrompt").toBool())
+        {
+            startPendingLyricsBuild();
+            return;
+        }
+
+        if (updateOverlay && updateOverlay->property("variantPrompt").toBool())
+        {
+            pendingUpdateAssetName = pendingUpdateBaseAssetName;
+            pendingUpdateAssetUrl = pendingUpdateBaseAssetUrl;
+            installPendingUpdate();
+        }
+        else
+        {
+            showUpdateVariantOverlay();
+        }
+    });
     QObject::connect(updateNoButton, &QPushButton::clicked, this, [this] {
+        if (updateOverlay && updateOverlay->property("lyricsBuildPrompt").toBool())
+        {
+            for (int id : pendingLyricsBuildTrackIds)
+            {
+                const Track* track = library.trackById(id);
+
+                if (track)
+                {
+                    declinedLyricsBuildTrackKeys.insert(track->path);
+                }
+            }
+
+            QStringList declinedLyrics = declinedLyricsBuildTrackKeys.values();
+            declinedLyrics.removeAll(QString());
+            declinedLyrics.sort(Qt::CaseInsensitive);
+            QSettings().setValue(QStringLiteral("lyrics/declinedBuildTracks"), declinedLyrics);
+            pendingLyricsBuildTrackIds.clear();
+            hideUpdateOverlay();
+            return;
+        }
+
+        if (updateOverlay && updateOverlay->property("variantPrompt").toBool())
+        {
+            pendingUpdateAssetName = pendingUpdateMlAssetName;
+            pendingUpdateAssetUrl = pendingUpdateMlAssetUrl;
+            installPendingUpdate();
+            return;
+        }
+
         if (!pendingUpdateTag.isEmpty())
         {
             QSettings().setValue(QStringLiteral("downloads/ignoredUpdateTag"), pendingUpdateTag);
@@ -1627,7 +2840,25 @@ void MainWindow::buildUi()
         hideUpdateOverlay();
     });
     QObject::connect(updateAskAgainButton, &QPushButton::clicked, this, [this] {
+        if (updateOverlay && updateOverlay->property("lyricsBuildRunning").toBool())
+        {
+            if (lyricsBuildCancel)
+            {
+                lyricsBuildCancel->store(true);
+            }
+
+            updateAskAgainButton->setEnabled(false);
+            updateAskAgainButton->setText(QStringLiteral("cancelling"));
+            return;
+        }
+
         hideUpdateOverlay();
+    });
+    QObject::connect(updateModeButton, &QPushButton::clicked, this, [this] {
+        if (updateOverlay && updateOverlay->property("lyricsBuildPrompt").toBool())
+        {
+            togglePendingLyricsBuildMode();
+        }
     });
     updateFetchingOverlayGeometry();
     updateUpdateOverlayGeometry();
@@ -1644,10 +2875,25 @@ void MainWindow::buildUi()
         const qint64 duration = player.durationMs();
         const qint64 positionMs = player.positionMs();
 
-        if (duration <= 0 || positionMs < duration / 10)
+        if (duration > 0 && positionMs > duration / 10)
         {
             player.seek(0);
+            refreshDiscordPresence(0, true);
+            QTimer::singleShot(350, this, [this] { refreshDiscordPresence(player.positionMs(), true); });
             return;
+        }
+
+        if (!activePlaylistTrackIds.isEmpty())
+        {
+            if (playPreviousInActivePlaylist())
+            {
+                return;
+            }
+
+            if (!activePlaylistTrackIds.isEmpty())
+            {
+                return;
+            }
         }
 
         for (const Album& album : library.albums())
@@ -1797,7 +3043,7 @@ void MainWindow::buildUi()
         }
     });
     QObject::connect(queue, &QTreeWidget::itemClicked, this, [this](QTreeWidgetItem* item, int column) {
-        if (item && column == 2)
+        if (item && column == 3)
         {
             player.removeQueueIndex(item->data(0, Qt::UserRole).toInt());
         }
@@ -1808,10 +3054,38 @@ void MainWindow::buildUi()
     QObject::connect(loadPlaylistButton, &QPushButton::clicked, this, &MainWindow::loadSelectedPlaylist);
     QObject::connect(deletePlaylistButton, &QPushButton::clicked, this, &MainWindow::deleteSelectedPlaylist);
     QObject::connect(playlistTracks, &QTreeWidget::itemDoubleClicked, this, [this](QTreeWidgetItem* item, int) {
-        if (item)
+        if (!item || !playlistTracks)
         {
-            enqueueTrackId(item->data(0, Qt::UserRole).toInt(), false);
+            return;
         }
+
+        const int start = playlistTracks->indexOfTopLevelItem(item);
+
+        if (start < 0)
+        {
+            return;
+        }
+
+        QVector<Track> items;
+        int playIndex = -1;
+
+        for (int row = 0; row < playlistTracks->topLevelItemCount(); ++row)
+        {
+            QTreeWidgetItem* rowItem = playlistTracks->topLevelItem(row);
+            const Track* track = rowItem ? library.trackById(rowItem->data(0, Qt::UserRole).toInt()) : nullptr;
+
+            if (track)
+            {
+                if (row == start)
+                {
+                    playIndex = items.size();
+                }
+
+                items << *track;
+            }
+        }
+
+        playTracks(items, qMax(0, playIndex));
     });
     QObject::connect(history, &QTreeWidget::itemDoubleClicked, this, [this](QTreeWidgetItem* item, int) {
         if (item)
@@ -1819,15 +3093,7 @@ void MainWindow::buildUi()
             playTrackId(item->data(0, Qt::UserRole).toInt());
         }
     });
-    QObject::connect(vibeRerollButton, &QPushButton::clicked, this, &MainWindow::populateVibe);
-    QObject::connect(vibe, &QTreeWidget::itemDoubleClicked, this, [this](QTreeWidgetItem* item, int) {
-        if (item)
-        {
-            playTrackId(item->data(0, Qt::UserRole).toInt());
-        }
-    });
     populatePlaylists();
-    populateVibe();
 
     auto* playPauseShortcut = new QShortcut(QKeySequence(Qt::Key_Space), this);
     playPauseShortcut->setContext(Qt::ApplicationShortcut);
@@ -1839,20 +3105,30 @@ void MainWindow::buildUi()
 void MainWindow::connectUi()
 {
     QObject::connect(&library, &LibraryScanner::scanFinished, this, &MainWindow::populateAlbums);
-    QObject::connect(&library, &LibraryScanner::scanFinished, this, &MainWindow::populateVibe);
     QObject::connect(search, &QLineEdit::textChanged, this, [this] { populateAlbums(); });
     QObject::connect(albumSort, &QComboBox::currentTextChanged, this, [this](const QString& mode) {
         settings->albumSortMode = mode;
 
         if (mode == QStringLiteral("absolute incomprehension"))
         {
+            ++cdFetchGeneration;
+            library.setCdTracks({});
             fetchAbsoluteAudio();
         }
-        else
+        else if (mode == QStringLiteral("cd"))
         {
             ++absoluteFetchGeneration;
             setAbsoluteFetching(false);
             library.setRemoteTracks({});
+            fetchCdAudio();
+        }
+        else
+        {
+            ++absoluteFetchGeneration;
+            ++cdFetchGeneration;
+            setAbsoluteFetching(false);
+            library.setRemoteTracks({});
+            library.setCdTracks({});
             populateAlbums();
         }
     });
@@ -1944,7 +3220,7 @@ void MainWindow::connectUi()
             playTrackId(item->data(0, Qt::UserRole).toInt());
         }
     });
-    QObject::connect(queue, &QTreeWidget::itemDoubleClicked, this, [this](QTreeWidgetItem* item, int column) { if (column != 2) { player.playQueueIndex(item->data(0, Qt::UserRole).toInt()); } });
+    QObject::connect(queue, &QTreeWidget::itemDoubleClicked, this, [this](QTreeWidgetItem* item, int column) { if (item && column != 3) { player.playQueueIndex(item->data(0, Qt::UserRole).toInt()); } });
     QObject::connect(&player, &PlaybackEngine::stateChanged, this, &MainWindow::updatePlaybackState);
     QObject::connect(&player, &PlaybackEngine::trackStarted, this, &MainWindow::updateNowPlaying);
     QObject::connect(&player, &PlaybackEngine::trackStarted, this, &MainWindow::lastfmUpdateNowPlaying);
@@ -1956,11 +3232,18 @@ void MainWindow::connectUi()
     QObject::connect(position, &QSlider::sliderReleased, this, [this] {
         seeking = false;
         player.seek(position->value());
+        refreshDiscordPresence(position->value(), true);
+        QTimer::singleShot(350, this, [this] { refreshDiscordPresence(player.positionMs(), true); });
     });
     QObject::connect(position, &QSlider::valueChanged, this, [this](int value) {
         if (seeking)
         {
             timeText->setText(QStringLiteral("%1 / %2").arg(formatDuration(value), formatDuration(player.durationMs())));
+        }
+        else if (position && position->isSliderDown())
+        {
+            refreshDiscordPresence(value, true);
+            QTimer::singleShot(350, this, [this] { refreshDiscordPresence(player.positionMs(), true); });
         }
     });
     QObject::connect(volume, &QSlider::valueChanged, this, [this](int value) {
@@ -1987,6 +3270,14 @@ void MainWindow::scanLibrary()
     const QString playingPath = player.currentTrack().path;
     const QStringList folders = settings->folders;
     const bool includeIncomplete = settings->includeIncompleteMetadata;
+    refreshCurrentTrackPresentation();
+    refreshNowPlayingBalance();
+
+    if (nowPlayingContainer && nowPlayingContainer->layout())
+    {
+        nowPlayingContainer->layout()->activate();
+    }
+
     setAbsoluteFetching(true);
     QTimer::singleShot(0, this, [this, playingPath, folders, includeIncomplete] {
         QApplication::setOverrideCursor(Qt::WaitCursor);
@@ -2010,10 +3301,18 @@ void MainWindow::scanLibrary()
         {
             fetchAbsoluteAudio();
         }
+        else if (settings->albumSortMode == QStringLiteral("cd"))
+        {
+            setAbsoluteFetching(false);
+            fetchCdAudio();
+        }
         else
         {
             setAbsoluteFetching(false);
+            library.setCdTracks({});
         }
+
+        promptBuildLyricsForUncachedTracks();
     });
 }
 
@@ -2022,16 +3321,28 @@ QVector<int> MainWindow::sortedAlbumIndexes() const
 {
     const QString mode = albumSort ? albumSort->currentText() : settings->albumSortMode;
     const bool absoluteMode = mode == QStringLiteral("absolute incomprehension");
-    QVector<int> indexes = library.searchAlbums(absoluteMode ? search->text() : search->text());
+    const bool cdMode = mode == QStringLiteral("cd");
+    QVector<int> indexes = library.searchAlbums(search->text(), settings && settings->extendedSearch);
 
-    indexes.erase(std::remove_if(indexes.begin(), indexes.end(), [this, absoluteMode](int index) {
+    indexes.erase(std::remove_if(indexes.begin(), indexes.end(), [this, absoluteMode, cdMode](int index) {
         if (index < 0 || index >= library.albums().size())
         {
             return true;
         }
 
-        const bool remote = library.albums()[index].remoteSite;
-        return absoluteMode ? !remote : remote;
+        const Album& album = library.albums()[index];
+
+        if (absoluteMode)
+        {
+            return !album.remoteSite;
+        }
+
+        if (cdMode)
+        {
+            return !album.cdTrack;
+        }
+
+        return album.remoteSite || album.cdTrack;
     }), indexes.end());
 
     const auto key = [this](int index) {
@@ -2051,7 +3362,7 @@ QVector<int> MainWindow::sortedAlbumIndexes() const
             return std::tie(left.releaseDate, left.releaseOrder, left.title) < std::tie(right.releaseDate, right.releaseOrder, right.title);
         });
     }
-    else if (mode == QStringLiteral("reverse release date") || absoluteMode)
+    else if (mode == QStringLiteral("reverse release date") || absoluteMode || cdMode)
     {
         std::sort(indexes.begin(), indexes.end(), [&](int a, int b) {
             const Album& left = library.albums()[a];
@@ -2115,11 +3426,25 @@ QPixmap MainWindow::albumIconForAlbum(const Album& album)
 
             if (settings->absoluteCoverCache && QFileInfo::exists(full))
             {
-                art.load(full);
+                QImageReader reader(full);
+            reader.setAutoTransform(true);
+            const QSize sourceSize = reader.size();
+            if (sourceSize.isValid())
+            {
+                reader.setScaledSize(sourceSize.scaled(size, size, Qt::KeepAspectRatio));
+            }
+            art = QPixmap::fromImage(reader.read());
             }
             else if (settings->absoluteCoverCache && QFileInfo::exists(cached))
             {
-                art.load(cached);
+                QImageReader reader(cached);
+            reader.setAutoTransform(true);
+            const QSize sourceSize = reader.size();
+            if (sourceSize.isValid())
+            {
+                reader.setScaledSize(sourceSize.scaled(size, size, Qt::KeepAspectRatio));
+            }
+            art = QPixmap::fromImage(reader.read());
             }
             else if (settings->absoluteCoverCache)
             {
@@ -2128,7 +3453,14 @@ QPixmap MainWindow::albumIconForAlbum(const Album& album)
         }
         else if (QFileInfo::exists(album.coverPath))
         {
-            art.load(album.coverPath);
+            QImageReader reader(album.coverPath);
+            reader.setAutoTransform(true);
+            const QSize sourceSize = reader.size();
+            if (sourceSize.isValid())
+            {
+                reader.setScaledSize(sourceSize.scaled(size, size, Qt::KeepAspectRatio));
+            }
+            art = QPixmap::fromImage(reader.read());
         }
     }
 
@@ -2139,7 +3471,7 @@ QPixmap MainWindow::albumIconForAlbum(const Album& album)
         if (track)
         {
             const bool allowFolderCover = album.trackIds.size() > 1 && !trackIsLooseLibraryRootFile(*track);
-            art = ArtworkReader::read(track->path, 0, allowFolderCover);
+            art = ArtworkReader::read(track->path, size, allowFolderCover);
         }
     }
 
@@ -2155,6 +3487,7 @@ QPixmap MainWindow::albumIconForAlbum(const Album& album)
 QPixmap MainWindow::coverPixmapForTrack(const Track& track)
 {
     QPixmap art;
+    const int previewSize = qBound(96, settings ? settings->coverSize * 2 : 280, 640);
 
     if (track.remoteSite && !track.coverPath.isEmpty())
     {
@@ -2163,11 +3496,25 @@ QPixmap MainWindow::coverPixmapForTrack(const Track& track)
 
         if (settings->absoluteCoverCache && QFileInfo::exists(full))
         {
-            art.load(full);
+            QImageReader reader(full);
+            reader.setAutoTransform(true);
+            const QSize sourceSize = reader.size();
+            if (sourceSize.isValid())
+            {
+                reader.setScaledSize(sourceSize.scaled(previewSize, previewSize, Qt::KeepAspectRatio));
+            }
+            art = QPixmap::fromImage(reader.read());
         }
         else if (settings->absoluteCoverCache && QFileInfo::exists(cached))
         {
-            art.load(cached);
+            QImageReader reader(cached);
+            reader.setAutoTransform(true);
+            const QSize sourceSize = reader.size();
+            if (sourceSize.isValid())
+            {
+                reader.setScaledSize(sourceSize.scaled(previewSize, previewSize, Qt::KeepAspectRatio));
+            }
+            art = QPixmap::fromImage(reader.read());
         }
         else if (track.coverPath.startsWith(QStringLiteral("http://"), Qt::CaseInsensitive) || track.coverPath.startsWith(QStringLiteral("https://"), Qt::CaseInsensitive))
         {
@@ -2175,7 +3522,14 @@ QPixmap MainWindow::coverPixmapForTrack(const Track& track)
         }
         else if (QFileInfo::exists(track.coverPath))
         {
-            art.load(track.coverPath);
+            QImageReader reader(track.coverPath);
+            reader.setAutoTransform(true);
+            const QSize sourceSize = reader.size();
+            if (sourceSize.isValid())
+            {
+                reader.setScaledSize(sourceSize.scaled(previewSize, previewSize, Qt::KeepAspectRatio));
+            }
+            art = QPixmap::fromImage(reader.read());
         }
     }
 
@@ -2192,502 +3546,10 @@ QPixmap MainWindow::coverPixmapForTrack(const Track& track)
             }
         }
 
-        art = ArtworkReader::read(track.path, 0, allowFolderCover);
+        art = ArtworkReader::read(track.path, previewSize, allowFolderCover);
     }
 
     return art;
-}
-
-QString MainWindow::cachedCoverPathForUrl(const QString& url) const
-{
-    const QByteArray hash = QCryptographicHash::hash(url.toUtf8(), QCryptographicHash::Sha1).toHex();
-    const QString suffix = QFileInfo(QUrl(url).path()).suffix().toLower();
-    const QString extension = suffix.isEmpty() ? QStringLiteral("png") : suffix;
-    const QString dir = QCoreApplication::applicationDirPath() + QStringLiteral("/cache/covers/absolute/thumbs");
-    QDir().mkpath(dir);
-    return QDir(dir).filePath(QString::fromLatin1(hash) + QLatin1Char('.') + extension);
-}
-
-QString MainWindow::fullCoverPathForUrl(const QString& url) const
-{
-    const QByteArray hash = QCryptographicHash::hash(url.toUtf8(), QCryptographicHash::Sha1).toHex();
-    const QString suffix = QFileInfo(QUrl(url).path()).suffix().toLower();
-    const QString extension = suffix.isEmpty() ? QStringLiteral("png") : suffix;
-    const QString dir = QCoreApplication::applicationDirPath() + QStringLiteral("/cache/covers/absolute/full");
-    QDir().mkpath(dir);
-    return QDir(dir).filePath(QString::fromLatin1(hash) + QLatin1Char('.') + extension);
-}
-
-QString MainWindow::absoluteDownloadDir() const
-{
-    const QString configured = settings->downloadLocation.trimmed();
-    const QString dir = configured.isEmpty() ? QCoreApplication::applicationDirPath() + QStringLiteral("/cache/downloads/absolute") : configured;
-    QDir().mkpath(dir);
-    return dir;
-}
-
-QString MainWindow::cachedAudioPathForUrl(const QString& url) const
-{
-    const QUrl qurl(url);
-    QString name = qurl.fileName(QUrl::FullyDecoded);
-
-    if (name.isEmpty())
-    {
-        const QByteArray hash = QCryptographicHash::hash(url.toUtf8(), QCryptographicHash::Sha1).toHex();
-        const QString suffix = QFileInfo(qurl.path()).suffix().toLower();
-        name = QString::fromLatin1(hash) + (suffix.isEmpty() ? QStringLiteral(".audio") : QLatin1Char('.') + suffix);
-    }
-
-    name.replace(QRegularExpression(QStringLiteral("[\\/:*?\"<>|]+")), QStringLiteral("_"));
-    return QDir(absoluteDownloadDir()).filePath(name);
-}
-
-
-qint64 MainWindow::displayDurationMs(const Track& track) const
-{
-    if (track.durationMs > 0)
-    {
-        return track.durationMs;
-    }
-
-    if (!track.remoteSite || track.path.isEmpty())
-    {
-        return 0;
-    }
-
-    const qint64 cached = QSettings().value(durationCacheKey(track.path), 0).toLongLong();
-
-    if (cached > 0)
-    {
-        return cached;
-    }
-
-    const QString local = remoteTrackLocalPath(track);
-
-    if (!local.isEmpty())
-    {
-        const DecodedAudio decoded = AudioDecoder::decode(local);
-        const qint64 duration = decoded.durationMs();
-        saveRemoteTrackDuration(track.path, duration);
-        return duration;
-    }
-
-    return 0;
-}
-
-void MainWindow::saveRemoteTrackDuration(const QString& url, qint64 durationMs) const
-{
-    if (url.isEmpty() || durationMs <= 0)
-    {
-        return;
-    }
-
-    QSettings().setValue(durationCacheKey(url), durationMs);
-}
-
-QString MainWindow::remoteTrackLocalPath(const Track& track) const
-{
-    if (!track.remoteSite || track.path.isEmpty())
-    {
-        return {};
-    }
-
-    const QString main = cachedAudioPathForUrl(track.path);
-
-    if (QFileInfo::exists(main))
-    {
-        return main;
-    }
-
-    for (const QString& line : track.metadata)
-    {
-        if (line.startsWith(QStringLiteral("audio alternate: ")))
-        {
-            const QString alt = cachedAudioPathForUrl(line.mid(QStringLiteral("audio alternate: ").size()).trimmed());
-
-            if (QFileInfo::exists(alt))
-            {
-                return alt;
-            }
-        }
-    }
-
-    return {};
-}
-
-bool MainWindow::remoteTrackDownloaded(const Track& track) const
-{
-    return !remoteTrackLocalPath(track).isEmpty();
-}
-
-bool MainWindow::remoteAlbumDownloaded(const Album& album) const
-{
-    if (!album.remoteSite || album.trackIds.isEmpty())
-    {
-        return false;
-    }
-
-    for (int id : album.trackIds)
-    {
-        const Track* track = library.trackById(id);
-
-        if (!track || !remoteTrackDownloaded(*track))
-        {
-            return false;
-        }
-    }
-
-    return true;
-}
-
-Track MainWindow::playableTrack(const Track& track) const
-{
-    Track result = track;
-    const QString local = remoteTrackLocalPath(track);
-
-    if (!local.isEmpty())
-    {
-        result.path = local;
-        result.metadata << QStringLiteral("remote source: %1").arg(track.path);
-    }
-
-    return result;
-}
-
-bool MainWindow::trackIsLooseLibraryRootFile(const Track& track) const
-{
-    if (track.remoteSite || track.path.isEmpty())
-    {
-        return false;
-    }
-
-    const QString trackDir = normalizedDirPath(QFileInfo(track.path).absolutePath());
-
-    for (const QString& folder : settings->folders)
-    {
-        if (trackDir == normalizedDirPath(folder))
-        {
-            return true;
-        }
-    }
-
-    return false;
-}
-
-void MainWindow::requestCoverCache(const QString& url)
-{
-    if (url.isEmpty() || pendingCoverDownloads.contains(url))
-    {
-        return;
-    }
-
-    pendingCoverDownloads.insert(url);
-    QNetworkRequest request{QUrl(url)};
-    request.setRawHeader("User-Agent", "r audio player");
-    QNetworkReply* reply = network.get(request);
-    QObject::connect(reply, &QNetworkReply::finished, this, [this, reply, url] {
-        pendingCoverDownloads.remove(url);
-        const QByteArray bytes = reply->readAll();
-        reply->deleteLater();
-        QImage image;
-
-        if (!image.loadFromData(bytes))
-        {
-            if (pendingAudioDownloads.isEmpty() && pendingCoverDownloads.isEmpty())
-            {
-                setAbsoluteFetching(false);
-            }
-
-            return;
-        }
-
-        const int target = qBound(96, settings->albumCoverSize * 4, 256);
-        image = image.scaled(target, target, Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation);
-        image.save(cachedCoverPathForUrl(url));
-
-        const Track current = player.currentTrack();
-        if (current.coverPath == url)
-        {
-            currentCover = QPixmap::fromImage(image);
-            refreshCurrentTrackPresentation();
-        }
-
-        populateAlbums();
-
-        if (pendingAudioDownloads.isEmpty() && pendingCoverDownloads.isEmpty())
-        {
-            setAbsoluteFetching(false);
-        }
-    });
-}
-
-void MainWindow::requestFullCoverThenShow(const QString& url)
-{
-    if (url.isEmpty())
-    {
-        showCoverWindow();
-        return;
-    }
-
-    const QString fullPath = fullCoverPathForUrl(url);
-
-    if (QFileInfo::exists(fullPath))
-    {
-        QPixmap full(fullPath);
-
-        if (!full.isNull())
-        {
-            currentCover = full;
-        }
-
-        showCoverWindow();
-        return;
-    }
-
-    setAbsoluteFetching(true);
-    pendingCoverDownloads.insert(url);
-    QNetworkRequest request{QUrl(url)};
-    request.setRawHeader("User-Agent", "r audio player");
-    QNetworkReply* reply = network.get(request);
-    QObject::connect(reply, &QNetworkReply::finished, this, [this, reply, url, fullPath] {
-        pendingCoverDownloads.remove(url);
-        const QByteArray bytes = reply->readAll();
-        reply->deleteLater();
-
-        if (!bytes.isEmpty())
-        {
-            QFile file(fullPath);
-
-            if (file.open(QIODevice::WriteOnly))
-            {
-                file.write(bytes);
-            }
-
-            QPixmap full;
-            full.loadFromData(bytes);
-
-            if (!full.isNull())
-            {
-                currentCover = full;
-            }
-        }
-        else if (!currentCover.isNull())
-        {
-            currentCover.save(fullPath);
-        }
-
-        if (pendingAudioDownloads.isEmpty() && pendingCoverDownloads.isEmpty())
-        {
-            setAbsoluteFetching(false);
-        }
-
-        showCoverWindow();
-    });
-}
-
-void MainWindow::downloadAbsoluteTrack(int id, bool showOverlay)
-{
-    const Track* track = library.trackById(id);
-
-    if (!track || !track->remoteSite || track->path.isEmpty())
-    {
-        return;
-    }
-
-    const QString target = cachedAudioPathForUrl(track->path);
-
-    if (QFileInfo::exists(target) || pendingAudioDownloads.contains(track->path))
-    {
-        populateTracks(selectedAlbumIndex);
-        populateAlbums();
-        return;
-    }
-
-    pendingAudioDownloads.insert(track->path);
-
-    if (showOverlay)
-    {
-        setAbsoluteFetching(true);
-    }
-
-    QNetworkRequest request{QUrl(track->path)};
-    request.setRawHeader("User-Agent", "r audio player");
-    QNetworkReply* reply = network.get(request);
-    QObject::connect(reply, &QNetworkReply::finished, this, [this, reply, url = track->path, target] {
-        pendingAudioDownloads.remove(url);
-        const QByteArray bytes = reply->readAll();
-        reply->deleteLater();
-
-        if (!bytes.isEmpty())
-        {
-            QFile file(target);
-
-            if (file.open(QIODevice::WriteOnly))
-            {
-                file.write(bytes);
-                file.close();
-                const DecodedAudio decoded = AudioDecoder::decode(target);
-                saveRemoteTrackDuration(url, decoded.durationMs());
-            }
-        }
-
-        populateTracks(selectedAlbumIndex);
-        populateAlbums();
-
-        if (pendingAudioDownloads.isEmpty() && pendingCoverDownloads.isEmpty())
-        {
-            setAbsoluteFetching(false);
-        }
-    });
-}
-
-void MainWindow::removeAbsoluteTrackDownload(int id)
-{
-    const Track* track = library.trackById(id);
-
-    if (!track || !track->remoteSite)
-    {
-        return;
-    }
-
-    QFile::remove(cachedAudioPathForUrl(track->path));
-
-    for (const QString& line : track->metadata)
-    {
-        if (line.startsWith(QStringLiteral("audio alternate: ")))
-        {
-            QFile::remove(cachedAudioPathForUrl(line.mid(QStringLiteral("audio alternate: ").size()).trimmed()));
-        }
-    }
-
-    populateTracks(selectedAlbumIndex);
-    populateAlbums();
-}
-
-void MainWindow::toggleAbsoluteTrackDownload(int id)
-{
-    const Track* track = library.trackById(id);
-
-    if (!track || !track->remoteSite)
-    {
-        return;
-    }
-
-    if (remoteTrackDownloaded(*track))
-    {
-        removeAbsoluteTrackDownload(id);
-    }
-    else
-    {
-        downloadAbsoluteTrack(id, true);
-    }
-}
-
-void MainWindow::downloadAbsoluteAlbum(int albumIndex)
-{
-    if (albumIndex < 0 || albumIndex >= library.albums().size())
-    {
-        return;
-    }
-
-    const Album& album = library.albums()[albumIndex];
-
-    if (!album.remoteSite)
-    {
-        return;
-    }
-
-    setAbsoluteFetching(true);
-
-    for (int id : album.trackIds)
-    {
-        downloadAbsoluteTrack(id, false);
-    }
-
-    if (!album.coverPath.isEmpty() && !QFileInfo::exists(fullCoverPathForUrl(album.coverPath)))
-    {
-        QNetworkRequest request{QUrl(album.coverPath)};
-        request.setRawHeader("User-Agent", "r audio player");
-        QNetworkReply* reply = network.get(request);
-        pendingCoverDownloads.insert(album.coverPath);
-        QObject::connect(reply, &QNetworkReply::finished, this, [this, reply, url = album.coverPath] {
-            pendingCoverDownloads.remove(url);
-            const QByteArray bytes = reply->readAll();
-            reply->deleteLater();
-
-            if (!bytes.isEmpty())
-            {
-                QFile full(fullCoverPathForUrl(url));
-
-                if (full.open(QIODevice::WriteOnly))
-                {
-                    full.write(bytes);
-                }
-            }
-
-            populateAlbums();
-
-            if (pendingAudioDownloads.isEmpty() && pendingCoverDownloads.isEmpty())
-            {
-                setAbsoluteFetching(false);
-            }
-        });
-    }
-
-    populateTracks(selectedAlbumIndex);
-    populateAlbums();
-
-    if (pendingAudioDownloads.isEmpty() && pendingCoverDownloads.isEmpty())
-    {
-        setAbsoluteFetching(false);
-    }
-}
-
-void MainWindow::removeAbsoluteAlbumDownload(int albumIndex)
-{
-    if (albumIndex < 0 || albumIndex >= library.albums().size())
-    {
-        return;
-    }
-
-    const Album& album = library.albums()[albumIndex];
-
-    if (!album.remoteSite)
-    {
-        return;
-    }
-
-    for (int id : album.trackIds)
-    {
-        removeAbsoluteTrackDownload(id);
-    }
-
-    if (!album.coverPath.isEmpty())
-    {
-        QFile::remove(fullCoverPathForUrl(album.coverPath));
-    }
-
-    populateTracks(selectedAlbumIndex);
-    populateAlbums();
-}
-
-void MainWindow::toggleAbsoluteAlbumDownload(int albumIndex)
-{
-    if (albumIndex < 0 || albumIndex >= library.albums().size())
-    {
-        return;
-    }
-
-    const Album& album = library.albums()[albumIndex];
-
-    if (remoteAlbumDownloaded(album))
-    {
-        removeAbsoluteAlbumDownload(albumIndex);
-    }
-    else
-    {
-        downloadAbsoluteAlbum(albumIndex);
-    }
 }
 
 void MainWindow::setAbsoluteFetching(bool enabled)
@@ -2730,890 +3592,6 @@ void MainWindow::updateFetchingOverlayGeometry()
     fetchingOverlay->raise();
 }
 
-void MainWindow::updateUpdateOverlayGeometry()
-{
-    if (!updateOverlay || !centralWidget())
-    {
-        return;
-    }
-
-    updateOverlay->setGeometry(centralWidget()->rect());
-
-    if (updateCard)
-    {
-        const int width = qBound(320, int(updateOverlay->width() * 0.88), 940);
-        updateCard->setMaximumWidth(width);
-        updateCard->setMinimumWidth(qMin(width, 320));
-
-        if (updateOverlayLabel)
-        {
-            const int textWidth = qMax(140, width - 48);
-            updateOverlayLabel->setMaximumWidth(textWidth);
-            QFont font = updateCard->font();
-            const int basePoint = font.pointSize() > 0 ? font.pointSize() : 11;
-            const int maxHeight = qMax(48, qMin(132, int(updateOverlay->height() * 0.22)));
-
-            for (int point = basePoint; point >= 8; --point)
-            {
-                font.setPointSize(point);
-                QFontMetrics metrics(font);
-                const QRect textRect = metrics.boundingRect(QRect(0, 0, textWidth, 1000), Qt::TextWordWrap | Qt::AlignCenter, updateOverlayLabel->text());
-
-                if (textRect.width() <= textWidth && textRect.height() <= maxHeight)
-                {
-                    break;
-                }
-            }
-
-            updateOverlayLabel->setFont(font);
-        }
-
-        if (updateReleaseNotesScroll && updateReleaseNotesLabel)
-        {
-            const int notesWidth = qMax(140, width - 48);
-            const int notesHeight = qBound(80, int(updateOverlay->height() * 0.28), 260);
-            updateReleaseNotesScroll->setMaximumWidth(notesWidth);
-            updateReleaseNotesScroll->setMinimumWidth(qMin(notesWidth, 280));
-            updateReleaseNotesScroll->setMaximumHeight(notesHeight);
-            updateReleaseNotesLabel->setMaximumWidth(qMax(120, notesWidth - 18));
-            QFont notesFont = updateCard->font();
-            const int notesPoint = notesFont.pointSize() > 0 ? notesFont.pointSize() : 10;
-            notesFont.setPointSize(qMax(8, notesPoint - 1));
-            updateReleaseNotesLabel->setFont(notesFont);
-        }
-    }
-
-    if (updateOverlay->isVisible())
-    {
-        updateOverlay->raise();
-    }
-}
-
-void MainWindow::setUpdateBackdropBlur(bool enabled)
-{
-    QWidget* root = centralWidget();
-
-    if (!root)
-    {
-        return;
-    }
-
-    const QList<QWidget*> widgets = root->findChildren<QWidget*>(QString(), Qt::FindDirectChildrenOnly);
-
-    for (QWidget* widget : widgets)
-    {
-        if (!widget || widget == updateOverlay || widget == fetchingOverlay)
-        {
-            continue;
-        }
-
-        if (enabled)
-        {
-            if (widget->property("updateBlurEffect").toBool() || widget->graphicsEffect())
-            {
-                continue;
-            }
-
-            auto* blur = new QGraphicsBlurEffect(widget);
-            blur->setBlurRadius(12);
-            widget->setGraphicsEffect(blur);
-            widget->setProperty("updateBlurEffect", true);
-        }
-        else if (widget->property("updateBlurEffect").toBool())
-        {
-            widget->setGraphicsEffect(nullptr);
-            widget->setProperty("updateBlurEffect", false);
-        }
-    }
-}
-
-void MainWindow::hideUpdateOverlay()
-{
-    if (updateOverlay)
-    {
-        updateOverlay->hide();
-    }
-
-    if (updateDownloadProgress)
-    {
-        updateDownloadProgress->hide();
-        updateDownloadProgress->setRange(0, 100);
-        updateDownloadProgress->setValue(0);
-    }
-
-    if (updateReleaseNotesScroll)
-    {
-        updateReleaseNotesScroll->hide();
-    }
-
-    setUpdateBackdropBlur(false);
-}
-
-void MainWindow::showUpdateOverlay(const QString& tag, const QString& name, const QString& url, const QString& notes)
-{
-#if defined(Q_OS_WIN)
-    if (!updateOverlay || !updateOverlayLabel)
-    {
-        return;
-    }
-
-    pendingUpdateTag = tag;
-    pendingUpdateAssetName = name;
-    pendingUpdateAssetUrl = url;
-    pendingUpdateNotes = notes.trimmed();
-    const QString versionText = tag.trimmed().isEmpty() ? QStringLiteral("a newer version") : QStringLiteral("version %1").arg(tag.trimmed());
-    updateOverlayLabel->setText(QStringLiteral("%1 is available; install it now?").arg(versionText));
-    if (updateReleaseNotesLabel && updateReleaseNotesScroll)
-    {
-        QString noteText = pendingUpdateNotes;
-        noteText.replace(QChar(0x2014), QLatin1Char('-'));
-        noteText.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
-        noteText.replace(QLatin1Char('\r'), QLatin1Char('\n'));
-        updateReleaseNotesLabel->setText(noteText.isEmpty() ? QString() : QStringLiteral("release notes:\n\n%1").arg(noteText));
-        updateReleaseNotesScroll->setVisible(!noteText.isEmpty());
-    }
-    if (updateDownloadProgress)
-    {
-        updateDownloadProgress->hide();
-        updateDownloadProgress->setRange(0, 100);
-        updateDownloadProgress->setValue(0);
-    }
-    updateYesButton->setEnabled(!pendingUpdateAssetUrl.isEmpty());
-    updateNoButton->setEnabled(true);
-    updateAskAgainButton->setEnabled(true);
-    updateYesButton->setToolTip(pendingUpdateAssetUrl.isEmpty() ? QStringLiteral("no release zip was found") : QString());
-    updateUpdateOverlayGeometry();
-    setUpdateBackdropBlur(true);
-    updateOverlay->show();
-    updateOverlay->raise();
-#else
-    Q_UNUSED(tag)
-    Q_UNUSED(name)
-    Q_UNUSED(url)
-    Q_UNUSED(notes)
-#endif
-}
-
-void MainWindow::checkForUpdates()
-{
-#if defined(Q_OS_WIN)
-    if (!settings || !settings->checkForUpdates)
-    {
-        return;
-    }
-
-    QNetworkRequest request{QUrl(QStringLiteral("https://api.github.com/repos/rshcgh/r-audio-player/releases/latest"))};
-    request.setRawHeader("User-Agent", "r-audio-player");
-    QNetworkReply* reply = network.get(request);
-    QObject::connect(reply, &QNetworkReply::finished, this, [this, reply] {
-        reply->deleteLater();
-
-        if (reply->error() != QNetworkReply::NoError)
-        {
-            return;
-        }
-
-        const QJsonDocument doc = QJsonDocument::fromJson(reply->readAll());
-        const QJsonObject root = doc.object();
-        const QString tag = root.value(QStringLiteral("tag_name")).toString();
-        const QString notes = root.value(QStringLiteral("body")).toString();
-        const QString local = appVersionText();
-
-        if (!remoteVersionIsNewer(tag, local))
-        {
-            return;
-        }
-
-        if (normalizedUpdateTag(QSettings().value(QStringLiteral("downloads/ignoredUpdateTag")).toString()) == normalizedUpdateTag(tag))
-        {
-            return;
-        }
-
-        QString assetName;
-        QString assetUrl;
-        const QJsonArray assets = root.value(QStringLiteral("assets")).toArray();
-
-        for (const QJsonValue& value : assets)
-        {
-            const QJsonObject asset = value.toObject();
-            const QString name = asset.value(QStringLiteral("name")).toString();
-            const QString url = asset.value(QStringLiteral("browser_download_url")).toString();
-            const QString lower = name.toLower();
-
-            if (url.isEmpty() || !lower.endsWith(QStringLiteral(".zip")))
-            {
-                continue;
-            }
-
-            if (assetUrl.isEmpty() || lower.contains(QStringLiteral("windows")) || lower.contains(QStringLiteral("win")))
-            {
-                assetName = name;
-                assetUrl = url;
-            }
-
-            if (lower.contains(QStringLiteral("windows")) || lower.contains(QStringLiteral("win")))
-            {
-                break;
-            }
-        }
-
-        showUpdateOverlay(tag, assetName, assetUrl, notes);
-    });
-#endif
-}
-
-void MainWindow::installPendingUpdate()
-{
-#if defined(Q_OS_WIN)
-    if (pendingUpdateAssetUrl.isEmpty())
-    {
-        hideUpdateOverlay();
-        QDesktopServices::openUrl(QUrl(QStringLiteral("https://github.com/rshcgh/r-audio-player/releases/latest")));
-        return;
-    }
-
-    if (updateYesButton)
-    {
-        updateYesButton->setEnabled(false);
-    }
-
-    if (updateNoButton)
-    {
-        updateNoButton->setEnabled(false);
-    }
-
-    if (updateAskAgainButton)
-    {
-        updateAskAgainButton->setEnabled(false);
-    }
-
-    if (updateDownloadProgress)
-    {
-        updateDownloadProgress->setRange(0, 100);
-        updateDownloadProgress->setValue(0);
-        updateDownloadProgress->show();
-    }
-
-    const QString updateDir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + QStringLiteral("/updates");
-    QDir().mkpath(updateDir);
-    const QString safeName = pendingUpdateAssetName.isEmpty() ? QStringLiteral("r_audio_player_update.zip") : QFileInfo(pendingUpdateAssetName).fileName();
-    const QString zipPath = QDir(updateDir).filePath(safeName);
-    QFile::remove(zipPath);
-    QNetworkRequest request{QUrl(pendingUpdateAssetUrl)};
-    request.setRawHeader("User-Agent", "r-audio-player");
-    QNetworkReply* reply = network.get(request);
-    QObject::connect(reply, &QNetworkReply::downloadProgress, this, [this](qint64 received, qint64 total) {
-        if (!updateDownloadProgress)
-        {
-            return;
-        }
-
-        if (total <= 0)
-        {
-            updateDownloadProgress->setRange(0, 0);
-            return;
-        }
-
-        updateDownloadProgress->setRange(0, 100);
-        updateDownloadProgress->setValue(int((received * 100) / total));
-    });
-    QObject::connect(reply, &QNetworkReply::finished, this, [this, reply, zipPath, updateDir] {
-        reply->deleteLater();
-
-        if (reply->error() != QNetworkReply::NoError)
-        {
-            if (updateOverlayLabel)
-            {
-                updateOverlayLabel->setText(QStringLiteral("update download failed: %1").arg(reply->errorString()));
-            }
-
-            if (updateDownloadProgress)
-            {
-                updateDownloadProgress->hide();
-            }
-
-            if (updateNoButton)
-            {
-                updateNoButton->setEnabled(true);
-            }
-
-            if (updateAskAgainButton)
-            {
-                updateAskAgainButton->setEnabled(true);
-            }
-
-            return;
-        }
-
-        QFile file(zipPath);
-
-        if (!file.open(QIODevice::WriteOnly))
-        {
-            if (updateOverlayLabel)
-            {
-                updateOverlayLabel->setText(QStringLiteral("could not save update zip"));
-            }
-
-            if (updateDownloadProgress)
-            {
-                updateDownloadProgress->hide();
-            }
-
-            if (updateNoButton)
-            {
-                updateNoButton->setEnabled(true);
-            }
-
-            if (updateAskAgainButton)
-            {
-                updateAskAgainButton->setEnabled(true);
-            }
-
-            return;
-        }
-
-        file.write(reply->readAll());
-        file.close();
-        const QString targetDir = QCoreApplication::applicationDirPath();
-        const QString exePath = QCoreApplication::applicationFilePath();
-        const QString extractDir = QDir(updateDir).filePath(QStringLiteral("extracted"));
-        const QString scriptPath = QDir(updateDir).filePath(QStringLiteral("apply-update.ps1"));
-        QFile script(scriptPath);
-
-        if (!script.open(QIODevice::WriteOnly | QIODevice::Text))
-        {
-            if (updateOverlayLabel)
-            {
-                updateOverlayLabel->setText(QStringLiteral("could not write update script"));
-            }
-
-            if (updateDownloadProgress)
-            {
-                updateDownloadProgress->hide();
-            }
-
-            if (updateNoButton)
-            {
-                updateNoButton->setEnabled(true);
-            }
-
-            if (updateAskAgainButton)
-            {
-                updateAskAgainButton->setEnabled(true);
-            }
-
-            return;
-        }
-
-        QTextStream out(&script);
-        out << QStringLiteral("$pidToWait = %1\n").arg(QCoreApplication::applicationPid());
-        out << QStringLiteral("$zip = '%1'\n").arg(escapedPowerShellSingleQuoted(QDir::toNativeSeparators(zipPath)));
-        out << QStringLiteral("$target = '%1'\n").arg(escapedPowerShellSingleQuoted(QDir::toNativeSeparators(targetDir)));
-        out << QStringLiteral("$exe = '%1'\n").arg(escapedPowerShellSingleQuoted(QDir::toNativeSeparators(exePath)));
-        out << QStringLiteral("$extract = '%1'\n").arg(escapedPowerShellSingleQuoted(QDir::toNativeSeparators(extractDir)));
-        out << QStringLiteral("while (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue) { Start-Sleep -Milliseconds 250 }\n");
-        out << QStringLiteral("if (Test-Path -LiteralPath $extract) { Remove-Item -LiteralPath $extract -Recurse -Force }\n");
-        out << QStringLiteral("New-Item -ItemType Directory -Path $extract -Force | Out-Null\n");
-        out << QStringLiteral("Expand-Archive -LiteralPath $zip -DestinationPath $extract -Force\n");
-        out << QStringLiteral("$children = Get-ChildItem -LiteralPath $extract -Force\n");
-        out << QStringLiteral("$dirs = @($children | Where-Object { $_.PSIsContainer })\n");
-        out << QStringLiteral("if ($children.Count -eq 1 -and $dirs.Count -eq 1) { $source = $dirs[0].FullName } else { $source = $extract }\n");
-        out << QStringLiteral("Get-ChildItem -LiteralPath $source -Force | Where-Object { $_.Name -ne '.github' -and $_.Name -ne '.vscode' } | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $target -Recurse -Force }\n");
-        out << QStringLiteral("Start-Process -FilePath $exe\n");
-        script.close();
-
-        if (updateOverlayLabel)
-        {
-            updateOverlayLabel->setText(QStringLiteral("installing update ..."));
-        }
-
-        if (updateDownloadProgress)
-        {
-            updateDownloadProgress->setRange(0, 100);
-            updateDownloadProgress->setValue(100);
-        }
-
-        QProcess::startDetached(QStringLiteral("powershell.exe"), QStringList{ QStringLiteral("-NoProfile"), QStringLiteral("-ExecutionPolicy"), QStringLiteral("Bypass"), QStringLiteral("-File"), QDir::toNativeSeparators(scriptPath) });
-        QCoreApplication::quit();
-    });
-#endif
-}
-
-void MainWindow::fetchAbsoluteAudio()
-{
-    const int token = ++absoluteFetchGeneration;
-    setAbsoluteFetching(true);
-    library.setRemoteTracks({});
-    populateAlbums();
-    QNetworkRequest request{QUrl(QStringLiteral("https://absoluteincomprehension.com/audio"))};
-    request.setRawHeader("User-Agent", "r audio player");
-    QNetworkReply* indexReply = network.get(request);
-    QObject::connect(indexReply, &QNetworkReply::finished, this, [this, indexReply, token] {
-        const QByteArray bytes = indexReply->readAll();
-        indexReply->deleteLater();
-
-        if (token != absoluteFetchGeneration)
-        {
-            return;
-        }
-
-        if (bytes.isEmpty())
-        {
-            setAbsoluteFetching(false);
-            return;
-        }
-
-        const QString html = QString::fromUtf8(bytes);
-        QRegularExpression releaseRe(QStringLiteral("<a[^>]+href=[\\\"']([^\\\"']*/audio/[^\\\"']*)[\\\"'][^>]*>(.*?)</a>"), QRegularExpression::DotMatchesEverythingOption | QRegularExpression::CaseInsensitiveOption);
-        auto makeAbsolute = [](QString href) {
-            href = htmlText(href).trimmed();
-
-            if (href.startsWith(QStringLiteral("//")))
-            {
-                return QStringLiteral("https:") + href;
-            }
-
-            if (href.startsWith(QStringLiteral("http://"), Qt::CaseInsensitive) || href.startsWith(QStringLiteral("https://"), Qt::CaseInsensitive))
-            {
-                return href;
-            }
-
-            if (!href.startsWith(QLatin1Char('/')))
-            {
-                href.prepend(QLatin1Char('/'));
-            }
-
-            return QStringLiteral("https://absoluteincomprehension.com") + href;
-        };
-
-        QVector<QPair<QString, QString>> releases;
-        QSet<QString> seen;
-        auto matches = releaseRe.globalMatch(html);
-
-        while (matches.hasNext())
-        {
-            const QRegularExpressionMatch match = matches.next();
-            const QString href = match.captured(1).trimmed();
-            const QString title = htmlText(match.captured(2));
-            const QString url = makeAbsolute(href);
-            const QString path = QUrl(url).path();
-
-            if (title.isEmpty() || title == QStringLiteral("*") || title.compare(QStringLiteral("audio"), Qt::CaseInsensitive) == 0 || path == QStringLiteral("/audio"))
-            {
-                continue;
-            }
-
-            if (!seen.contains(url))
-            {
-                seen.insert(url);
-                releases << qMakePair(url, title);
-            }
-        }
-
-        if (releases.isEmpty())
-        {
-            library.setRemoteTracks(parseAbsoluteAudioPage(bytes));
-            setAbsoluteFetching(false);
-            return;
-        }
-
-        auto remaining = std::make_shared<int>(releases.size());
-        auto collected = std::make_shared<QVector<Track>>();
-
-        for (int i = 0; i < releases.size(); ++i)
-        {
-            const QString releaseUrl = releases[i].first;
-            const QString releaseTitle = releases[i].second;
-            QNetworkRequest pageRequest{QUrl(releaseUrl)};
-            pageRequest.setRawHeader("User-Agent", "r audio player");
-            QNetworkReply* reply = network.get(pageRequest);
-
-            QObject::connect(reply, &QNetworkReply::finished, this, [this, reply, releaseUrl, releaseTitle, i, token, remaining, collected] {
-                const QByteArray page = reply->readAll();
-                reply->deleteLater();
-
-                if (token == absoluteFetchGeneration && !page.isEmpty())
-                {
-                    QVector<Track> pageTracks = parseAbsoluteReleasePage(page, releaseUrl, releaseTitle, i + 1);
-
-                    for (Track track : pageTracks)
-                    {
-                        collected->append(track);
-                    }
-                }
-
-                --(*remaining);
-
-                if (*remaining == 0 && token == absoluteFetchGeneration)
-                {
-                    QHash<QString, Track> best;
-                    QHash<QString, int> bestScore;
-                    auto qualityScore = [](const QString& path) {
-                        const QString ext = QFileInfo(QUrl(path).path()).suffix().toLower();
-
-                        if (ext == QStringLiteral("flac")) return 90;
-                        if (ext == QStringLiteral("wav")) return 80;
-                        if (ext == QStringLiteral("alac")) return 75;
-                        if (ext == QStringLiteral("m4a")) return 70;
-                        if (ext == QStringLiteral("opus")) return 65;
-                        if (ext == QStringLiteral("oga") || ext == QStringLiteral("ogg")) return 60;
-                        if (ext == QStringLiteral("aac")) return 55;
-                        if (ext == QStringLiteral("mp3")) return 50;
-                        if (ext == QStringLiteral("mp2")) return 40;
-                        return 0;
-                    };
-
-                    for (const Track& track : *collected)
-                    {
-                        QString key = track.albumArtist.toCaseFolded() + QChar(0x1f) + track.album.toCaseFolded() + QChar(0x1f) + QString::number(track.trackNo) + QChar(0x1f) + QFileInfo(QUrl(track.path).path()).completeBaseName().toCaseFolded();
-                        const int score = qualityScore(track.path);
-
-                        if (!best.contains(key) || bestScore.value(key) < score)
-                        {
-                            best.insert(key, track);
-                            bestScore.insert(key, score);
-                        }
-                    }
-
-                    QVector<Track> tracks = best.values();
-                    std::sort(tracks.begin(), tracks.end(), [](const Track& a, const Track& b) {
-                        return std::tie(a.releaseOrder, a.album, a.trackNo, a.title) < std::tie(b.releaseOrder, b.album, b.trackNo, b.title);
-                    });
-
-                    for (int j = 0; j < tracks.size(); ++j)
-                    {
-                        tracks[j].id = j;
-                    }
-
-                    library.setRemoteTracks(tracks);
-
-                    if (pendingCoverDownloads.isEmpty())
-                    {
-                        setAbsoluteFetching(false);
-                    }
-                }
-            });
-        }
-    });
-}
-
-QVector<Track> MainWindow::parseAbsoluteAudioPage(const QByteArray&) const
-{
-    return {};
-}
-
-QVector<Track> MainWindow::parseAbsoluteReleasePage(const QByteArray& bytes, const QString& releaseUrl, const QString& releaseTitleFallback, int releaseOrder) const
-{
-    const QString html = QString::fromUtf8(bytes);
-    QVector<Track> tracks;
-    const QUrl baseUrl(releaseUrl);
-    const QString slug = baseUrl.path().section(QLatin1Char('/'), -1);
-
-    auto absoluteUrl = [&](QString href) {
-        href = htmlText(href).trimmed();
-
-        if (href.startsWith(QStringLiteral("//")))
-        {
-            return QStringLiteral("https:") + href;
-        }
-
-        return baseUrl.resolved(QUrl(href)).toString();
-    };
-
-    auto decodedFileName = [](const QString& url) {
-        QString name = QUrl(url).fileName(QUrl::FullyDecoded);
-
-        if (name.isEmpty())
-        {
-            name = QFileInfo(QUrl(url).path()).fileName();
-        }
-
-        return htmlText(name);
-    };
-
-    auto displayFromFile = [](QString file) {
-        file = QFileInfo(file).completeBaseName().simplified();
-        file.remove(QRegularExpression(QStringLiteral("^#?\\s*\\d+\\s*[-._ ]*")));
-        return file.simplified();
-    };
-
-    auto titleKey = [&](QString value) {
-        value = displayFromFile(value).toCaseFolded();
-        value.replace(QRegularExpression(QStringLiteral("\\s+")), QStringLiteral(" "));
-        return value;
-    };
-
-    auto qualityScore = [](const QString& filename) {
-        const QString ext = QFileInfo(QUrl(filename).path()).suffix().toLower();
-
-        if (ext == QStringLiteral("flac")) return 90;
-        if (ext == QStringLiteral("wav")) return 80;
-        if (ext == QStringLiteral("alac")) return 75;
-        if (ext == QStringLiteral("m4a")) return 70;
-        if (ext == QStringLiteral("opus")) return 65;
-        if (ext == QStringLiteral("oga") || ext == QStringLiteral("ogg")) return 60;
-        if (ext == QStringLiteral("aac")) return 55;
-        if (ext == QStringLiteral("mp3")) return 50;
-        if (ext == QStringLiteral("mp2")) return 40;
-        return 0;
-    };
-
-    QString releaseTitle = releaseTitleFallback;
-    QRegularExpression h1Re(QStringLiteral("<h1[^>]*>(.*?)</h1>"), QRegularExpression::DotMatchesEverythingOption | QRegularExpression::CaseInsensitiveOption);
-    QRegularExpressionMatch h1 = h1Re.match(html);
-
-    if (h1.hasMatch())
-    {
-        const QString title = htmlText(h1.captured(1));
-
-        if (!title.isEmpty())
-        {
-            releaseTitle = title;
-        }
-    }
-
-    QString artist = QStringLiteral("absolute incomprehension");
-    QRegularExpression userRe(QStringLiteral("<a[^>]+href=[\\\"'][^\\\"']*/users?/[^\\\"']+[\\\"'][^>]*>(.*?)</a>"), QRegularExpression::DotMatchesEverythingOption | QRegularExpression::CaseInsensitiveOption);
-    QRegularExpressionMatch user = userRe.match(html);
-
-    if (user.hasMatch())
-    {
-        const QString parsed = htmlText(user.captured(1));
-
-        if (!parsed.isEmpty())
-        {
-            artist = parsed;
-        }
-    }
-
-    QString coverUrl;
-    QString firstUploadImage;
-    QString firstImage;
-    QRegularExpression imageRe(QStringLiteral("<img[^>]+src=[\\\"']([^\\\"']+)[\\\"']"), QRegularExpression::CaseInsensitiveOption);
-    auto images = imageRe.globalMatch(html);
-
-    while (images.hasNext())
-    {
-        const QString url = absoluteUrl(images.next().captured(1));
-        const QString file = decodedFileName(url).toLower();
-
-        if (firstImage.isEmpty())
-        {
-            firstImage = url;
-        }
-
-        if (url.contains(QStringLiteral("/uploads/audio/")) && (slug.isEmpty() || url.contains(slug)))
-        {
-            if (firstUploadImage.isEmpty())
-            {
-                firstUploadImage = url;
-            }
-
-            if (file.startsWith(QStringLiteral("cover.")) || file == QStringLiteral("cover"))
-            {
-                coverUrl = url;
-                break;
-            }
-        }
-    }
-
-    if (coverUrl.isEmpty())
-    {
-        coverUrl = firstUploadImage;
-    }
-
-    QString uploadBase;
-
-    if (!coverUrl.isEmpty() && coverUrl.contains(QStringLiteral("/uploads/audio/")))
-    {
-        uploadBase = coverUrl.left(coverUrl.lastIndexOf(QLatin1Char('/')) + 1);
-    }
-
-    if (uploadBase.isEmpty() && !slug.isEmpty())
-    {
-        uploadBase = QStringLiteral("https://absolute-incomprehension-bucket-534883914177-eu-north-1-an.s3.eu-north-1.amazonaws.com/uploads/audio/%1/").arg(slug);
-    }
-
-    struct TrackLine
-    {
-        unsigned int number = 0;
-        QString fileName;
-        QString title;
-    };
-
-    QVector<TrackLine> lines;
-    QRegularExpression trackRe(QStringLiteral("#\\s*(\\d+)\\s*([^<\\n\\r]+?\\.(?:mp3|mp2|flac|wav|ogg|oga|opus|m4a|mp4|aac|alac))"), QRegularExpression::CaseInsensitiveOption);
-    auto trackMatches = trackRe.globalMatch(html);
-
-    while (trackMatches.hasNext())
-    {
-        const QRegularExpressionMatch match = trackMatches.next();
-        TrackLine line;
-        line.number = match.captured(1).toUInt();
-        const QString visibleName = htmlText(match.captured(2));
-        const QString numberedName = QStringLiteral("%1 %2").arg(line.number, 2, 10, QChar('0')).arg(visibleName);
-        line.fileName = numberedName;
-        line.title = displayFromFile(numberedName);
-
-        if (!line.fileName.isEmpty())
-        {
-            lines << line;
-        }
-    }
-
-    QVector<QString> urls;
-    QRegularExpression sourceRe(QStringLiteral("(?:src|href|data-src)=[\\\"']([^\\\"']+\\.(?:mp3|mp2|flac|wav|ogg|oga|opus|m4a|mp4|aac|alac)(?:\\?[^\\\"']*)?)[\\\"']"), QRegularExpression::CaseInsensitiveOption);
-    auto sourceMatches = sourceRe.globalMatch(html);
-    QSet<QString> seenUrls;
-
-    while (sourceMatches.hasNext())
-    {
-        const QString url = absoluteUrl(sourceMatches.next().captured(1));
-
-        if (!seenUrls.contains(url))
-        {
-            seenUrls.insert(url);
-            urls << url;
-        }
-    }
-
-    if (urls.isEmpty() && !uploadBase.isEmpty())
-    {
-        for (const TrackLine& line : lines)
-        {
-            QString unnumbered = htmlText(line.fileName);
-            unnumbered.remove(QRegularExpression(QStringLiteral("^\\d+\\s+")));
-            const QStringList candidates = {
-                line.fileName,
-                QStringLiteral("%1 %2").arg(line.number).arg(displayFromFile(line.fileName) + QLatin1Char('.') + QFileInfo(line.fileName).suffix()),
-                unnumbered
-            };
-
-            for (const QString& candidate : candidates)
-            {
-                if (candidate.trimmed().isEmpty())
-                {
-                    continue;
-                }
-
-                const QByteArray encoded = QUrl::toPercentEncoding(candidate.trimmed(), QByteArray(), QByteArray("/"));
-                const QString generated = uploadBase + QString::fromLatin1(encoded);
-
-                if (!seenUrls.contains(generated))
-                {
-                    seenUrls.insert(generated);
-                    urls << generated;
-                }
-            }
-        }
-    }
-
-    if (lines.isEmpty())
-    {
-        for (int i = 0; i < urls.size(); ++i)
-        {
-            TrackLine line;
-            line.number = i + 1;
-            line.fileName = decodedFileName(urls[i]);
-            line.title = displayFromFile(line.fileName);
-            lines << line;
-        }
-    }
-
-    QHash<QString, Track> bestTracks;
-    QHash<QString, int> bestQuality;
-
-    for (int i = 0; i < lines.size(); ++i)
-    {
-        const TrackLine& line = lines[i];
-        QString chosen;
-        const QString wantedKey = titleKey(line.fileName);
-
-        for (const QString& url : urls)
-        {
-            const QString name = decodedFileName(url);
-            const QString nameKey = titleKey(name);
-
-            if (nameKey == wantedKey || name.contains(line.fileName, Qt::CaseInsensitive) || line.fileName.contains(name, Qt::CaseInsensitive))
-            {
-                if (chosen.isEmpty() || qualityScore(url) > qualityScore(chosen))
-                {
-                    chosen = url;
-                }
-            }
-        }
-
-        if (chosen.isEmpty() && i < urls.size())
-        {
-            chosen = urls[i];
-        }
-
-        if (chosen.isEmpty())
-        {
-            continue;
-        }
-
-        const QString key = QString::number(line.number) + QChar(0x1f) + wantedKey;
-        const int score = qualityScore(chosen);
-
-        if (bestTracks.contains(key) && bestQuality.value(key) >= score)
-        {
-            continue;
-        }
-
-        Track track;
-        track.id = tracks.size();
-        track.remoteSite = true;
-        track.path = chosen;
-        track.durationMs = QSettings().value(durationCacheKey(track.path), 0).toLongLong();
-        track.coverPath = coverUrl;
-        track.album = releaseTitle;
-        track.albumArtist = artist;
-        track.artists = { artist };
-        track.trackNo = line.number;
-        track.title = line.title.isEmpty() ? displayFromFile(chosen) : line.title;
-        track.metadataComplete = true;
-        track.releaseOrder = releaseOrder;
-        track.releaseDate = QStringLiteral("absolute-%1").arg(releaseOrder, 6, 10, QChar('0'));
-        track.metadata << QStringLiteral("source: absolute incomprehension");
-        track.metadata << QStringLiteral("release page: %1").arg(releaseUrl);
-        track.metadata << QStringLiteral("audio: %1").arg(track.path);
-
-        for (const QString& url : urls)
-        {
-            if (url != track.path && titleKey(decodedFileName(url)) == wantedKey)
-            {
-                track.metadata << QStringLiteral("audio alternate: %1").arg(url);
-            }
-        }
-
-        if (!coverUrl.isEmpty())
-        {
-            track.metadata << QStringLiteral("cover: %1").arg(coverUrl);
-        }
-
-        bestTracks.insert(key, track);
-        bestQuality.insert(key, score);
-    }
-
-    tracks = bestTracks.values();
-    std::sort(tracks.begin(), tracks.end(), [](const Track& a, const Track& b) {
-        if (a.trackNo != b.trackNo)
-        {
-            return a.trackNo < b.trackNo;
-        }
-
-        return QString::localeAwareCompare(a.title, b.title) < 0;
-    });
-
-    for (int i = 0; i < tracks.size(); ++i)
-    {
-        tracks[i].id = i;
-    }
-
-    return tracks;
-}
-
 void MainWindow::updateNowPlayingChipForSkin(const Skin& skin)
 {
     if (!nowPlaying)
@@ -3646,6 +3624,15 @@ void MainWindow::populateAlbums()
 
     QSet<QString> visibleAlbumKeys;
     const bool absoluteMode = (albumSort ? albumSort->currentText() : settings->albumSortMode) == QStringLiteral("absolute incomprehension");
+
+    if (albums->property("absoluteMode").toBool() != absoluteMode)
+    {
+        albums->setProperty("absoluteMode", absoluteMode);
+        repolishTree(albums);
+    }
+
+    const int placeholderAlbumCoverSize = qBound(16, settings->albumCoverSize, 96);
+    const QIcon placeholderAlbumIcon = settings->showAlbumCovers && !absoluteMode ? QIcon(noCoverPixmap(placeholderAlbumCoverSize)) : QIcon();
 
     if (downloadAlbumButton)
     {
@@ -3682,7 +3669,7 @@ void MainWindow::populateAlbums()
             auto* row = new QWidget(albums->viewport());
             row->setObjectName(QStringLiteral("absoluteAlbumRow"));
             auto* layout = new QHBoxLayout(row);
-            layout->setContentsMargins(4, 3, 4, 3);
+            layout->setContentsMargins(0, 0, 0, 0);
             layout->setSpacing(6);
 
             if (settings->showAlbumCovers)
@@ -3708,6 +3695,8 @@ void MainWindow::populateAlbums()
             tuneAbsoluteDownloadButton(download, downloaded);
             layout->addWidget(download, 0, Qt::AlignRight | Qt::AlignVCenter);
             const int rowHeight = qMax(settings->showAlbumCovers ? qBound(16, settings->albumCoverSize, 96) : 0, download->height()) + 6;
+            row->setAttribute(Qt::WA_TranslucentBackground, true);
+            row->setAutoFillBackground(false);
             row->setFixedHeight(rowHeight);
             item->setSizeHint(QSize(1, rowHeight));
             albums->setItemWidget(item, row);
@@ -3719,7 +3708,8 @@ void MainWindow::populateAlbums()
 
             if (settings->showAlbumCovers)
             {
-                item->setIcon(QIcon(albumIconForAlbum(album)));
+                item->setIcon(placeholderAlbumIcon);
+                item->setData(Qt::UserRole + 1, false);
             }
         }
 
@@ -3743,19 +3733,24 @@ void MainWindow::populateAlbums()
     albums->setUpdatesEnabled(albumUpdates);
     tracks->setUpdatesEnabled(trackUpdates);
 
+    refreshVisibleAlbumIcons();
+
     if (absoluteMode)
     {
         albums->doItemsLayout();
         refreshAbsoluteAlbumDownloadButtons();
-        auto refreshRows = [this] {
+        QTimer::singleShot(0, this, [this] {
             if (albumSort && albumSort->currentText() == QStringLiteral("absolute incomprehension"))
             {
                 refreshAbsoluteAlbumDownloadButtons();
             }
-        };
-        QTimer::singleShot(0, this, refreshRows);
-        QTimer::singleShot(25, this, refreshRows);
-        QTimer::singleShot(100, this, refreshRows);
+        });
+        QTimer::singleShot(60, this, [this] {
+            if (albumSort && albumSort->currentText() == QStringLiteral("absolute incomprehension"))
+            {
+                refreshAbsoluteAlbumDownloadButtons();
+            }
+        });
     }
 }
 
@@ -3766,7 +3761,7 @@ void MainWindow::populateTracks(int albumIndex)
     tracks->clear();
     selectedAlbumIndex = albumIndex;
 
-    const QVector<int> ids = library.searchTracksInAlbum(albumIndex, search->text());
+    const QVector<int> ids = library.searchTracksInAlbum(albumIndex, search->text(), settings && settings->extendedSearch);
     const int numberWidth = trackNumberWidth(albumIndex);
 
     for (int id : ids)
@@ -3784,7 +3779,7 @@ void MainWindow::populateTracks(int albumIndex)
         item->setText(2, formatDuration(displayDurationMs(*track)));
         item->setTextAlignment(0, Qt::AlignLeft | Qt::AlignVCenter);
         item->setTextAlignment(1, Qt::AlignLeft | Qt::AlignVCenter);
-        item->setTextAlignment(2, Qt::AlignLeft | Qt::AlignVCenter);
+        item->setTextAlignment(2, Qt::AlignRight | Qt::AlignVCenter);
         item->setTextAlignment(3, Qt::AlignLeft | Qt::AlignVCenter);
         item->setData(0, Qt::UserRole, id);
 
@@ -3829,16 +3824,24 @@ void MainWindow::populateQueue(const QVector<Track>& items)
 {
     queue->clear();
 
+    const int numberWidth = qMax(1, QString::number(qMax(1, items.size())).size());
+
     for (int i = 0; i < items.size(); ++i)
     {
         const Track& track = items[i];
         auto* item = new QTreeWidgetItem(queue);
-        item->setText(0, QStringLiteral("%1. %2 - %3").arg(i + 1).arg(track.displayArtist(), track.title));
-        item->setText(1, formatDuration(track.durationMs));
-        item->setText(2, QStringLiteral("x"));
-        item->setTextAlignment(2, Qt::AlignCenter);
+        item->setText(0, QStringLiteral("%1").arg(i + 1, numberWidth, 10, QChar('0')));
+        item->setText(1, QStringLiteral("%1 - %2").arg(track.title, track.displayArtist()));
+        item->setText(2, formatDuration(displayDurationMs(track)));
+        item->setText(3, QStringLiteral("x"));
+        item->setTextAlignment(0, Qt::AlignLeft | Qt::AlignVCenter);
+        item->setTextAlignment(1, Qt::AlignLeft | Qt::AlignVCenter);
+        item->setTextAlignment(2, Qt::AlignRight | Qt::AlignVCenter);
+        item->setTextAlignment(3, Qt::AlignCenter);
         item->setData(0, Qt::UserRole, i);
     }
+
+    refreshAuxiliaryPanelLayout();
 }
 
 void MainWindow::selectAlbum(int albumIndex)
@@ -3847,7 +3850,7 @@ void MainWindow::selectAlbum(int albumIndex)
     refreshPlayPauseButton();
 }
 
-void MainWindow::playTrackId(int id, bool fillAutoplayQueue)
+void MainWindow::playTrackId(int id, bool fillAutoplayQueue, bool startPlayback)
 {
     const Track* track = library.trackById(id);
 
@@ -3856,13 +3859,102 @@ void MainWindow::playTrackId(int id, bool fillAutoplayQueue)
         return;
     }
 
+    clearActivePlaylistPlayback();
     currentTrackId = id;
     player.clearQueue();
-    player.playNow(playableTrack(*track));
-    if (fillAutoplayQueue)
+    if (startPlayback)
+    {
+        player.playNow(playableTrack(*track));
+    }
+    else
+    {
+        player.playNowPaused(playableTrack(*track));
+    }
+    if (fillAutoplayQueue && startPlayback)
     {
         ensureAutoplayQueue();
     }
+}
+
+void MainWindow::clearActivePlaylistPlayback()
+{
+    activePlaylistTrackIds.clear();
+    activePlaylistTracks.clear();
+    activePlaylistCurrentIndex = -1;
+}
+
+bool MainWindow::playPreviousInActivePlaylist()
+{
+    if (activePlaylistTrackIds.isEmpty() || currentTrackId < 0)
+    {
+        return false;
+    }
+
+    int currentIndex = activePlaylistCurrentIndex;
+
+    if (currentIndex < 0 || currentIndex >= activePlaylistTrackIds.size() || activePlaylistTrackIds[currentIndex] != currentTrackId)
+    {
+        currentIndex = activePlaylistTrackIds.indexOf(currentTrackId);
+    }
+
+    if (currentIndex < 0)
+    {
+        clearActivePlaylistPlayback();
+        return false;
+    }
+
+    activePlaylistCurrentIndex = currentIndex;
+
+    if (currentIndex == 0)
+    {
+        return false;
+    }
+
+    const int previousIndex = currentIndex - 1;
+    Track previousTrack;
+
+    if (previousIndex >= 0 && previousIndex < activePlaylistTracks.size())
+    {
+        previousTrack = activePlaylistTracks[previousIndex];
+    }
+
+    if (previousTrack.id < 0)
+    {
+        const Track* track = library.trackById(activePlaylistTrackIds[previousIndex]);
+
+        if (track)
+        {
+            previousTrack = *track;
+        }
+    }
+
+    if (previousTrack.id < 0)
+    {
+        return false;
+    }
+
+    player.clearQueue();
+    currentTrackId = previousTrack.id;
+    activePlaylistCurrentIndex = previousIndex;
+    player.playNow(playableTrack(previousTrack));
+
+    for (int i = currentIndex; i < activePlaylistTracks.size(); ++i)
+    {
+        if (activePlaylistTracks[i].id >= 0)
+        {
+            player.enqueue(playableTrack(activePlaylistTracks[i]));
+        }
+    }
+
+    if (activePlaylistTracks.isEmpty())
+    {
+        for (int i = currentIndex; i < activePlaylistTrackIds.size(); ++i)
+        {
+            enqueueTrackId(activePlaylistTrackIds[i], false);
+        }
+    }
+
+    return true;
 }
 
 void MainWindow::enqueueTrackId(int id, bool next)
@@ -3892,6 +3984,57 @@ void MainWindow::playNextInAlbum()
     {
         enqueueTrackId(id, false);
     }
+}
+
+bool MainWindow::playPreviousFromHistory()
+{
+    if (!history || history->topLevelItemCount() < 2)
+    {
+        return false;
+    }
+
+    int previousId = -1;
+    for (int row = history->topLevelItemCount() - 2; row >= 0; --row)
+    {
+        QTreeWidgetItem* item = history->topLevelItem(row);
+
+        if (!item)
+        {
+            continue;
+        }
+
+        bool ok = false;
+        const int id = item->data(0, Qt::UserRole).toInt(&ok);
+
+        if (ok && id >= 0 && id != currentTrackId)
+        {
+            previousId = id;
+            break;
+        }
+    }
+
+    if (previousId < 0)
+    {
+        return false;
+    }
+
+    const Track* previousTrack = library.trackById(previousId);
+
+    if (!previousTrack)
+    {
+        return false;
+    }
+
+    const Track* currentTrack = currentTrackId >= 0 ? library.trackById(currentTrackId) : nullptr;
+    currentTrackId = previousId;
+    player.playNow(playableTrack(*previousTrack));
+
+    if (currentTrack)
+    {
+        player.enqueueNext(playableTrack(*currentTrack));
+    }
+
+    return true;
 }
 
 void MainWindow::ensureAutoplayQueue()
@@ -3988,6 +4131,7 @@ void MainWindow::applySettings(const AppSettings& value)
         || settings->outputChannels != value.outputChannels;
     const bool downloadLocationChanged = settings->downloadLocation != value.downloadLocation;
     const bool checkUpdatesChanged = settings->checkForUpdates != value.checkForUpdates;
+    const bool lyricsModeChanged = settings->lyricsUseMl != value.lyricsUseMl;
     const Track restoreTrack = player.currentTrack();
     const qint64 restorePosition = player.positionMs();
     const PlaybackEngine::State restoreState = player.state();
@@ -4004,12 +4148,30 @@ void MainWindow::applySettings(const AppSettings& value)
     player.setVolume(settings->volume);
     player.setQueuePlaybackEnabled(settings->autoplay);
     player.setOutputConfig(settings->outputDeviceName, settings->outputSampleRate, settings->outputChannels);
-#if defined(Q_OS_WIN)
+
+    if (discordPresence)
+    {
+        discordPresence->setEnabled(settings->discordRichPresence);
+        const Track discordTrack = player.currentTrack();
+
+        if (settings->discordRichPresence && !discordTrack.path.isEmpty())
+        {
+            discordPresence->setPlayback(discordTrack, player.state() == PlaybackEngine::State::Playing, displayDurationMs(discordTrack), player.positionMs());
+        }
+        else
+        {
+            discordPresence->clear();
+        }
+    }
     if (checkUpdatesChanged && settings->checkForUpdates)
     {
         QTimer::singleShot(0, this, &MainWindow::checkForUpdates);
     }
-#endif
+
+    if (lyricsModeChanged && lyricsPanelActive())
+    {
+        startLyricsSyncForCurrentTrack();
+    }
 
     if (restoreActive)
     {
@@ -4070,12 +4232,34 @@ void MainWindow::applySettings(const AppSettings& value)
 
 void MainWindow::updatePlaybackState(PlaybackEngine::State state)
 {
+    if (visualizer)
+    {
+        const Track visualTrack = player.currentTrack();
+        visualizer->setVisible(settings && settings->showVisualizer && !visualTrack.path.isEmpty() && state == PlaybackEngine::State::Playing);
+        refreshNowPlayingBalance();
+    }
+
     if (state == PlaybackEngine::State::Stopped)
     {
         currentTrackId = -1;
         currentCover = QPixmap();
         refreshInfoTab(Track{});
+        startLyricsSync(Track{});
         refreshCurrentTrackPresentation();
+    }
+
+    if (discordPresence)
+    {
+        const Track discordTrack = player.currentTrack();
+
+        if (state == PlaybackEngine::State::Stopped || discordTrack.path.isEmpty())
+        {
+            discordPresence->clear();
+        }
+        else
+        {
+            discordPresence->setPlayback(discordTrack, state == PlaybackEngine::State::Playing, displayDurationMs(discordTrack), player.positionMs());
+        }
     }
 
     refreshPlayPauseButton();
@@ -4093,13 +4277,27 @@ void MainWindow::refreshPlayPauseButton()
 
     if (selected >= 0 && selected != currentTrackId)
     {
-        playPause->setText(QStringLiteral("play"));
+        if (settings && settings->preferPauseOverPlay && currentTrackId >= 0 && (currentState == PlaybackEngine::State::Playing || currentState == PlaybackEngine::State::Paused))
+        {
+            playPause->setText(currentState == PlaybackEngine::State::Playing ? QStringLiteral("pause") : QStringLiteral("play"));
+        }
+        else
+        {
+            playPause->setText(QStringLiteral("play"));
+        }
         return;
     }
 
     if (selectedAlbumIndex >= 0 && selectedAlbumIndex < library.albums().size() && !library.albums()[selectedAlbumIndex].trackIds.contains(currentTrackId))
     {
-        playPause->setText(QStringLiteral("play"));
+        if (settings && settings->preferPauseOverPlay && currentTrackId >= 0 && (currentState == PlaybackEngine::State::Playing || currentState == PlaybackEngine::State::Paused))
+        {
+            playPause->setText(currentState == PlaybackEngine::State::Playing ? QStringLiteral("pause") : QStringLiteral("play"));
+        }
+        else
+        {
+            playPause->setText(QStringLiteral("play"));
+        }
         return;
     }
 
@@ -4109,20 +4307,101 @@ void MainWindow::refreshPlayPauseButton()
 void MainWindow::updateNowPlaying(const Track& track)
 {
     currentTrackId = track.id;
+
+    if (!activePlaylistTrackIds.isEmpty())
+    {
+        int index = -1;
+        const auto matchesTrack = [&track](const Track& candidate) {
+            return (candidate.id >= 0 && candidate.id == track.id) || (!candidate.path.isEmpty() && candidate.path == track.path);
+        };
+
+        if (!activePlaylistTracks.isEmpty())
+        {
+            const QVector<int> candidates = { activePlaylistCurrentIndex, activePlaylistCurrentIndex + 1, activePlaylistCurrentIndex - 1 };
+
+            for (int candidate : candidates)
+            {
+                if (candidate >= 0 && candidate < activePlaylistTracks.size() && matchesTrack(activePlaylistTracks[candidate]))
+                {
+                    index = candidate;
+                    break;
+                }
+            }
+
+            if (index < 0)
+            {
+                for (int i = 0; i < activePlaylistTracks.size(); ++i)
+                {
+                    if (matchesTrack(activePlaylistTracks[i]))
+                    {
+                        index = i;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (index < 0)
+        {
+            int idIndex = activePlaylistCurrentIndex;
+
+            if (idIndex < 0 || idIndex >= activePlaylistTrackIds.size() || activePlaylistTrackIds[idIndex] != track.id)
+            {
+                idIndex = activePlaylistTrackIds.indexOf(track.id);
+            }
+
+            index = idIndex;
+        }
+
+        if (index >= 0)
+        {
+            activePlaylistCurrentIndex = index;
+        }
+        else
+        {
+            clearActivePlaylistPlayback();
+        }
+    }
+
     scrobbledCurrentTrack = false;
-    currentCover = coverPixmapForTrack(track);
+    currentCover = settings && settings->trackFormat.contains(QStringLiteral("cover")) ? coverPixmapForTrack(track) : QPixmap();
     syncCurrentTrackSelection(track.id);
 
     if (history && track.id >= 0)
     {
         auto* item = new QTreeWidgetItem(history);
-        item->setText(0, QStringLiteral("%1 - %2").arg(track.displayArtist(), track.title));
-        item->setText(1, formatDuration(displayDurationMs(track)));
+        const int number = history->topLevelItemCount();
+        const int numberWidth = qMax(1, QString::number(qMax(1, number)).size());
+        item->setText(0, QStringLiteral("%1").arg(number, numberWidth, 10, QChar('0')));
+        item->setText(1, QStringLiteral("%1 - %2").arg(track.title, track.displayArtist()));
+        item->setText(2, formatDuration(displayDurationMs(track)));
+        item->setTextAlignment(0, Qt::AlignLeft | Qt::AlignVCenter);
+        item->setTextAlignment(1, Qt::AlignLeft | Qt::AlignVCenter);
+        item->setTextAlignment(2, Qt::AlignRight | Qt::AlignVCenter);
+        item->setTextAlignment(3, Qt::AlignLeft | Qt::AlignVCenter);
         item->setData(0, Qt::UserRole, track.id);
+        const int historyCount = history->topLevelItemCount();
+        const int historyWidth = qMax(1, QString::number(qMax(1, historyCount)).size());
+
+        for (int row = 0; row < historyCount; ++row)
+        {
+            if (QTreeWidgetItem* numbered = history->topLevelItem(row))
+            {
+                numbered->setText(0, QStringLiteral("%1").arg(row + 1, historyWidth, 10, QChar('0')));
+            }
+        }
+
+        refreshAuxiliaryPanelLayout();
         history->scrollToBottom();
     }
 
     refreshInfoTab(track);
+    startLyricsSync(track);
+
+    if (discordPresence)
+    {
+        discordPresence->setPlayback(track, player.state() == PlaybackEngine::State::Playing, displayDurationMs(track), player.positionMs());
+    }
 
     refreshCurrentTrackPresentation();
     refreshPlayPauseButton();
@@ -4155,7 +4434,7 @@ void MainWindow::refreshCurrentTrackPresentation()
 
     if (visualizer)
     {
-        visualizer->setVisible(settings->showVisualizer && !track.path.isEmpty() && player.state() != PlaybackEngine::State::Stopped);
+        visualizer->setVisible(settings->showVisualizer && !track.path.isEmpty() && player.state() == PlaybackEngine::State::Playing);
     }
 
     refreshNowPlayingBalance();
@@ -4180,7 +4459,7 @@ void MainWindow::refreshCurrentTrackPresentation()
         return;
     }
 
-    if (currentCover.isNull())
+    if (showCover && currentCover.isNull())
     {
         currentCover = coverPixmapForTrack(track);
     }
@@ -4203,7 +4482,7 @@ void MainWindow::refreshCurrentTrackPresentation()
 
     if (visualizer)
     {
-        visualizer->setVisible(settings->showVisualizer);
+        visualizer->setVisible(settings->showVisualizer && !track.path.isEmpty() && player.state() == PlaybackEngine::State::Playing);
     }
 
     nowPlaying->setVisible(showText);
@@ -4213,6 +4492,24 @@ void MainWindow::refreshCurrentTrackPresentation()
     refreshNowPlayingBalance();
     nowPlaying->updateGeometry();
     nowPlaying->update();
+}
+
+
+void MainWindow::refreshDiscordPresence(qint64 positionMs, bool forceTimestamp)
+{
+    if (!discordPresence || !settings || !settings->discordRichPresence)
+    {
+        return;
+    }
+
+    const Track track = player.currentTrack();
+
+    if (track.path.isEmpty())
+    {
+        return;
+    }
+
+    discordPresence->setPlayback(track, player.state() == PlaybackEngine::State::Playing, displayDurationMs(track), positionMs >= 0 ? positionMs : player.positionMs(), forceTimestamp);
 }
 
 void MainWindow::updatePosition(qint64 cursorMs, qint64 lengthMs)
@@ -4226,6 +4523,7 @@ void MainWindow::updatePosition(qint64 cursorMs, qint64 lengthMs)
     const QString time = QStringLiteral("%1 / %2").arg(formatDuration(cursorMs), formatDuration(lengthMs));
     timeText->setText(time);
     timeText->setMinimumWidth(timeText->fontMetrics().horizontalAdvance(time) + 14);
+    updateLyricsPosition(cursorMs);
 
     if (currentTrackId >= 0 && lengthMs > 0)
     {
@@ -4358,14 +4656,83 @@ void MainWindow::refreshBackground(QWidget* target) const
     updateBackgroundFilter(target, active ? path : QString(), settings->fillBackground);
 }
 
-void MainWindow::populateVibe()
+
+void MainWindow::applyTargetDialogLook(QWidget* dialog) const
 {
-    if (!vibe)
+    if (!dialog || !settings)
     {
         return;
     }
 
-    vibe->clear();
+    const Skin skin = SkinManager::load(settings->skinName);
+    const bool backgroundActive = !settings->backgroundImagePath.isEmpty() && QFileInfo::exists(settings->backgroundImagePath);
+    QColor panel(skin.panel);
+    QColor panelAlt(skin.panelAlt);
+    panel.setAlpha(backgroundActive ? skin.backgroundPanelOpacity : skin.panelOpacity);
+    panelAlt.setAlpha(backgroundActive ? skin.backgroundControlOpacity : skin.controlOpacity);
+    const QString css = QStringLiteral(R"css(
+QDialog#editTagsDialog, QDialog#ripCdDialog, QDialog#lookupCdDialog, QDialog#dedupeDialog, QProgressDialog#ripCdProgressDialog { background: %2; color: %1; border: 0px; }
+QDialog#editTagsDialog QWidget, QDialog#ripCdDialog QWidget, QDialog#lookupCdDialog QWidget, QDialog#dedupeDialog QWidget, QProgressDialog#ripCdProgressDialog QWidget { color: %1; }
+QDialog#ripCdDialog QWidget#ripCdBody, QDialog#ripCdDialog QWidget#ripCdSection, QDialog#ripCdDialog QScrollArea#ripCdScroll, QDialog#ripCdDialog QScrollArea#ripCdScroll > QWidget > QWidget { background: transparent; border: 0px; }
+QDialog#editTagsDialog QPlainTextEdit, QDialog#lookupCdDialog QPlainTextEdit, QDialog#dedupeDialog QPlainTextEdit, QDialog#ripCdDialog QPlainTextEdit { background-color: %3; color: %1; border: 1px solid %4; }
+)css")
+        .arg(skin.text, panel.name(QColor::HexArgb), panelAlt.name(QColor::HexArgb), skin.border);
+    dialog->setStyleSheet(qApp->styleSheet() + css);
+    dialog->setPalette(qApp->palette());
+    dialog->setAutoFillBackground(false);
+    dialog->setAttribute(Qt::WA_StyledBackground, false);
+    dialog->setAttribute(Qt::WA_NoSystemBackground, false);
+    dialog->setAttribute(Qt::WA_OpaquePaintEvent, false);
+
+    const QObjectList children = dialog->children();
+
+    for (QObject* child : children)
+    {
+        if (child && child->objectName() == QStringLiteral("__r_target_dialog_background_filter"))
+        {
+            dialog->removeEventFilter(child);
+            child->deleteLater();
+        }
+    }
+
+    for (QAbstractItemView* view : dialog->findChildren<QAbstractItemView*>())
+    {
+        view->setAutoFillBackground(false);
+        view->viewport()->setAutoFillBackground(false);
+        QPalette palette = view->palette();
+        palette.setColor(QPalette::Base, QColor(Qt::transparent));
+        palette.setColor(QPalette::Window, QColor(Qt::transparent));
+        palette.setColor(QPalette::Text, QColor(skin.text));
+        palette.setColor(QPalette::WindowText, QColor(skin.text));
+        palette.setColor(QPalette::Highlight, QColor(skin.accent));
+        palette.setColor(QPalette::HighlightedText, QColor(skin.accentText));
+        view->setPalette(palette);
+        view->viewport()->setPalette(palette);
+        view->viewport()->setStyleSheet(QStringLiteral("background: transparent; color: %1;").arg(skin.text));
+    }
+
+    if (!backgroundActive)
+    {
+        repolishTree(dialog);
+        return;
+    }
+
+    dialog->setAttribute(Qt::WA_NoSystemBackground, true);
+    auto* filter = new TargetDialogBackgroundFilter(dialog, *settings);
+    filter->setObjectName(QStringLiteral("__r_target_dialog_background_filter"));
+    dialog->installEventFilter(filter);
+    repolishTree(dialog);
+    dialog->update();
+}
+
+void MainWindow::populateMiscSuggestions()
+{
+    if (!miscSuggestions)
+    {
+        return;
+    }
+
+    miscSuggestions->clear();
     QVector<int> ids;
 
     for (const Track& track : library.tracks())
@@ -4381,7 +4748,7 @@ void MainWindow::populateVibe()
         ids.swapItemsAt(i, QRandomGenerator::global()->bounded(i + 1));
     }
 
-    const int requested = vibeRerollCount ? vibeRerollCount->value() : 12;
+    const int requested = miscRerollCount ? miscRerollCount->value() : 12;
     const int count = qMin(requested, ids.size());
 
     for (int i = 0; i < count; ++i)
@@ -4393,7 +4760,7 @@ void MainWindow::populateVibe()
             continue;
         }
 
-        auto* item = new QTreeWidgetItem(vibe);
+        auto* item = new QTreeWidgetItem(miscSuggestions);
         item->setText(0, QStringLiteral("%1 - %2").arg(track->displayArtist(), track->title));
         item->setText(1, formatDuration(track->durationMs));
         item->setData(0, Qt::UserRole, track->id);
@@ -4433,6 +4800,620 @@ void MainWindow::refreshInfoTab(const Track& track)
     }
 
     infoLabel->setText(lines.join(QStringLiteral("\n")));
+}
+
+bool MainWindow::lyricsPanelActive() const
+{
+    return lyricsLabel
+        && lyricsScroll
+        && lyricsPanelWidget
+        && toolsTabs
+        && toolsTabs->currentWidget() == infoPageWidget
+        && lyricsPanelWidget->isVisible()
+        && lyricsScroll->isVisible()
+        && isVisible();
+}
+
+void MainWindow::startLyricsSyncForCurrentTrack()
+{
+    const Track track = player.currentTrack();
+    startLyricsSync(track);
+}
+
+void MainWindow::startLyricsSync(const Track& track)
+{
+    cancelLyricsSync();
+    lyricsTrackId = track.id;
+    activeLyricIndex = -1;
+    currentLyrics = LyricsSyncResult{};
+
+    if (!lyricsLabel)
+    {
+        return;
+    }
+
+    if (!lyricsPanelActive())
+    {
+        if (track.path.isEmpty())
+        {
+            lyricsLabel->setText(QStringLiteral("nothing playing"));
+        }
+        else if (track.unsyncedLyrics.trimmed().isEmpty())
+        {
+            lyricsLabel->setText(QStringLiteral("no tag.unsyncedlyrics content"));
+        }
+        else
+        {
+            lyricsLabel->setText(QStringLiteral("open info to sync lyrics"));
+        }
+
+        return;
+    }
+
+    if (track.path.isEmpty())
+    {
+        lyricsLabel->setText(QStringLiteral("nothing playing"));
+        return;
+    }
+
+    if (track.unsyncedLyrics.trimmed().isEmpty())
+    {
+        lyricsLabel->setText(QStringLiteral("no tag.unsyncedlyrics content"));
+        return;
+    }
+
+    const qint64 durationForEstimate = displayDurationMs(track);
+    lyricsStatusEstimateMs = settings && settings->lyricsUseMl
+        ? qBound<qint64>(qint64(45000), qint64(durationForEstimate * 1.15) + qint64(55000), qint64(540000))
+        : qBound<qint64>(qint64(3500), qint64(durationForEstimate * 0.10) + qint64(2500), qint64(70000));
+    setLyricsSyncStatusVisible(true);
+    const int trackId = track.id;
+    const QString lyrics = track.unsyncedLyrics;
+    const Track playable = playableTrack(track);
+    const QString audioPath = QFileInfo::exists(playable.path) ? playable.path : QString();
+    const qint64 duration = displayDurationMs(track);
+    auto* watcher = new QFutureWatcher<LyricsSyncResult>(this);
+    auto cancel = std::make_shared<std::atomic_bool>(false);
+    lyricsSyncCancel = cancel;
+    QObject::connect(watcher, &QFutureWatcher<LyricsSyncResult>::finished, this, [this, watcher, trackId, cancel] {
+        const LyricsSyncResult result = watcher->result();
+        watcher->deleteLater();
+        setLyricsSyncStatusVisible(false);
+
+        if (lyricsSyncCancel == cancel)
+        {
+            lyricsSyncCancel.reset();
+        }
+
+        if (cancel->load() || trackId != currentTrackId || trackId != lyricsTrackId || !lyricsPanelActive())
+        {
+            return;
+        }
+
+        currentLyrics = result;
+        activeLyricIndex = -1;
+        refreshLyricsTab(player.positionMs());
+    });
+    const bool useMl = settings ? settings->lyricsUseMl : true;
+    watcher->setFuture(QtConcurrent::run([lyrics, audioPath, duration, useMl, cancel] {
+        return LyricsSync::sync(lyrics, audioPath, duration, useMl, cancel);
+    }));
+}
+
+void MainWindow::refreshLyricsTab(qint64 cursorMs)
+{
+    if (!lyricsPanelActive())
+    {
+        return;
+    }
+
+    if (!lyricsLabel)
+    {
+        return;
+    }
+
+    if (currentTrackId < 0)
+    {
+        lyricsLabel->setText(QStringLiteral("nothing playing"));
+        return;
+    }
+
+    if (!currentLyrics.hasLyrics)
+    {
+        const Track* track = library.trackById(currentTrackId);
+
+        if (track && !track->unsyncedLyrics.trimmed().isEmpty() && lyricsStatusTimer.isActive())
+        {
+            updateLyricsSyncStatusText();
+        }
+        else
+        {
+            lyricsLabel->setText(track && !track->unsyncedLyrics.trimmed().isEmpty() ? QStringLiteral("syncing lyrics . 0%") : QStringLiteral("no tag.unsyncedlyrics content"));
+        }
+
+        return;
+    }
+
+    if (currentLyrics.lines.isEmpty())
+    {
+        lyricsLabel->setText(currentLyrics.status.toHtmlEscaped());
+        return;
+    }
+
+    int active = -1;
+
+    if (cursorMs >= 0)
+    {
+        for (int i = 0; i < currentLyrics.lines.size(); ++i)
+        {
+            const SyncedLyricLine& line = currentLyrics.lines[i];
+
+            if (cursorMs >= line.startMs && cursorMs < line.endMs)
+            {
+                active = i;
+                break;
+            }
+
+            if (cursorMs >= line.startMs)
+            {
+                active = i;
+            }
+        }
+    }
+
+    QString html;
+    html += QStringLiteral("<div align=\"center\" style=\"margin-bottom:4px\"><span style=\"opacity:.72\">%1</span></div>").arg(currentLyrics.status.toHtmlEscaped());
+
+    for (int i = 0; i < currentLyrics.lines.size(); ++i)
+    {
+        const SyncedLyricLine& line = currentLyrics.lines[i];
+        const QString text = line.text.toHtmlEscaped();
+
+        if (i == active)
+        {
+            html += QStringLiteral("<div align=\"center\"><span style=\"font-weight:700; font-size:115%\">%1</span></div>").arg(text);
+        }
+        else
+        {
+            html += QStringLiteral("<div align=\"center\"><span style=\"opacity:.64\">%1</span></div>").arg(text);
+        }
+    }
+
+    lyricsLabel->setText(html);
+    activeLyricIndex = active;
+
+    if (active >= 0 && lyricsScroll)
+    {
+        QTimer::singleShot(0, this, [this, active] {
+            if (!lyricsScroll || !lyricsLabel)
+            {
+                return;
+            }
+            const int lineHeight = qMax(1, lyricsLabel->fontMetrics().height() + 6);
+            const int target = qMax(0, active * lineHeight - lyricsScroll->viewport()->height() / 2);
+            lyricsScroll->verticalScrollBar()->setValue(target);
+        });
+    }
+}
+
+void MainWindow::updateLyricsPosition(qint64 cursorMs)
+{
+    if (!lyricsPanelActive() || currentLyrics.lines.isEmpty())
+    {
+        return;
+    }
+
+    int active = -1;
+
+    for (int i = 0; i < currentLyrics.lines.size(); ++i)
+    {
+        const SyncedLyricLine& line = currentLyrics.lines[i];
+
+        if (cursorMs >= line.startMs && cursorMs < line.endMs)
+        {
+            active = i;
+            break;
+        }
+
+        if (cursorMs >= line.startMs)
+        {
+            active = i;
+        }
+    }
+
+    if (active != activeLyricIndex)
+    {
+        refreshLyricsTab(cursorMs);
+    }
+}
+
+void MainWindow::updateLyricsSyncStatusText()
+{
+    if (!lyricsLabel)
+    {
+        return;
+    }
+
+    if (!lyricsPanelActive())
+    {
+        lyricsStatusTimer.stop();
+        return;
+    }
+
+    const QString dots = QString(qMax(1, lyricsStatusDots), QLatin1Char('.'));
+    const int shownPercent = qBound(0, lyricsStatusPercent, 99);
+    lyricsLabel->setText(QStringLiteral("syncing lyrics %1 %2%").arg(dots).arg(shownPercent));
+}
+
+void MainWindow::setLyricsSyncStatusVisible(bool running)
+{
+    if (running)
+    {
+        lyricsStatusDots = 1;
+        lyricsStatusPercent = 0;
+        lyricsStatusElapsed.restart();
+        updateLyricsSyncStatusText();
+
+        if (!lyricsStatusTimer.isActive())
+        {
+            lyricsStatusTimer.start();
+        }
+    }
+    else
+    {
+        lyricsStatusTimer.stop();
+        lyricsStatusDots = 0;
+        lyricsStatusPercent = 0;
+        lyricsStatusEstimateMs = 60000;
+    }
+}
+
+void MainWindow::updateLyricsBuildPromptText()
+{
+    if (!settings || !updateOverlayLabel)
+    {
+        return;
+    }
+
+    qint64 totalDuration = 0;
+
+    for (int id : pendingLyricsBuildTrackIds)
+    {
+        const Track* track = library.trackById(id);
+
+        if (track)
+        {
+            totalDuration += qMax<qint64>(displayDurationMs(*track), 180000);
+        }
+    }
+
+    const int count = pendingLyricsBuildTrackIds.size();
+    const qint64 estimateMs = settings->lyricsUseMl
+        ? qBound<qint64>(count * qint64(90000), qint64(totalDuration * 1.25) + count * qint64(45000), count * qint64(720000))
+        : qBound<qint64>(count * qint64(8000), qint64(totalDuration * 0.12) + count * qint64(3000), count * qint64(70000));
+    lyricsBuildEstimateMs = estimateMs;
+    const QString mode = settings->lyricsUseMl ? QStringLiteral("ml hybrid") : QStringLiteral("heuristic");
+    updateOverlayLabel->setText(QStringLiteral("build lyrics for %1 uncached track%2?\nestimated time: %3\nmode: %4").arg(count).arg(count == 1 ? QString() : QStringLiteral("s")).arg(formatDuration(estimateMs)).arg(mode));
+
+    if (updateAskAgainButton)
+    {
+        updateAskAgainButton->setText(QStringLiteral("ask again next time"));
+        updateAskAgainButton->setToolTip(QString());
+    }
+
+    if (updateModeButton)
+    {
+        updateModeButton->setText(settings->lyricsUseMl ? QStringLiteral("use heuristic") : QStringLiteral("use ml hybrid"));
+        updateModeButton->setToolTip(QStringLiteral("switch lyric cache build mode"));
+    }
+}
+
+void MainWindow::updateLyricsBuildStatusText()
+{
+    if (!updateOverlayLabel || !updateOverlay || !updateOverlay->property("lyricsBuildRunning").toBool())
+    {
+        return;
+    }
+
+    QString etaText;
+    if (lyricsBuildElapsed.isValid() && lyricsBuildProgressValue > 0 && lyricsBuildProgressMax > 0)
+    {
+        const qint64 elapsed = qMax<qint64>(1, lyricsBuildElapsed.elapsed());
+        const qint64 projected = elapsed * lyricsBuildProgressMax / qMax(1, lyricsBuildProgressValue);
+        etaText = QStringLiteral("\neta: %1").arg(formatDuration(qMax<qint64>(0, projected - elapsed)));
+    }
+    else if (lyricsBuildEstimateMs > 0)
+    {
+        etaText = QStringLiteral("\neta: %1").arg(formatDuration(lyricsBuildEstimateMs));
+    }
+
+    updateOverlayLabel->setText(QStringLiteral("building lyric cache %1%2").arg(QString(qMax(1, lyricsBuildStatusDots), QLatin1Char('.')), etaText));
+}
+
+void MainWindow::setLyricsBuildStatusVisible(bool running)
+{
+    if (running)
+    {
+        lyricsBuildStatusDots = 1;
+        lyricsBuildElapsed.restart();
+        updateLyricsBuildStatusText();
+
+        if (!lyricsBuildStatusTimer.isActive())
+        {
+            lyricsBuildStatusTimer.start();
+        }
+    }
+    else
+    {
+        lyricsBuildStatusTimer.stop();
+        lyricsBuildStatusDots = 0;
+        lyricsBuildEstimateMs = 0;
+        lyricsBuildProgressValue = 0;
+        lyricsBuildProgressMax = 0;
+    }
+}
+
+void MainWindow::togglePendingLyricsBuildMode()
+{
+    if (!settings)
+    {
+        return;
+    }
+
+    settings->lyricsUseMl = !settings->lyricsUseMl;
+    settings->save();
+    promptBuildLyricsForUncachedTracks();
+}
+
+void MainWindow::cancelLyricsSync()
+{
+    setLyricsSyncStatusVisible(false);
+
+    if (lyricsSyncCancel)
+    {
+        lyricsSyncCancel->store(true);
+        lyricsSyncCancel.reset();
+    }
+}
+
+void MainWindow::promptBuildLyricsForUncachedTracks()
+{
+    if (!settings || !updateOverlay || !updateOverlayLabel)
+    {
+        return;
+    }
+
+    QVector<int> ids;
+
+    for (const Track& track : library.tracks())
+    {
+        if (track.remoteSite || track.unsyncedLyrics.trimmed().isEmpty() || declinedLyricsBuildTrackKeys.contains(track.path))
+        {
+            continue;
+        }
+
+        const Track playable = playableTrack(track);
+        const QString audioPath = QFileInfo::exists(playable.path) ? playable.path : QString();
+
+        if (audioPath.isEmpty())
+        {
+            continue;
+        }
+
+        const qint64 duration = displayDurationMs(track);
+
+        if (LyricsSync::hasEmbeddedTiming(track.unsyncedLyrics, duration) || LyricsSync::hasCachedSync(track.unsyncedLyrics, audioPath, duration, settings->lyricsUseMl))
+        {
+            continue;
+        }
+
+        ids << track.id;
+    }
+
+    if (ids.isEmpty())
+    {
+        pendingLyricsBuildTrackIds.clear();
+
+        if (updateOverlay->property("lyricsBuildPrompt").toBool())
+        {
+            hideUpdateOverlay();
+        }
+
+        return;
+    }
+
+    pendingLyricsBuildTrackIds = ids;
+    updateOverlay->setProperty("lyricsBuildPrompt", true);
+    updateOverlay->setProperty("lyricsBuildRunning", false);
+    updateOverlay->setProperty("variantPrompt", false);
+    updateLyricsBuildPromptText();
+
+    if (updateReleaseNotesScroll)
+    {
+        updateReleaseNotesScroll->hide();
+    }
+
+    if (updateDownloadProgress)
+    {
+        updateDownloadProgress->hide();
+        updateDownloadProgress->setRange(0, 100);
+        updateDownloadProgress->setValue(0);
+    }
+
+    updateYesButton->show();
+    updateNoButton->show();
+    updateAskAgainButton->show();
+    if (updateModeButton)
+    {
+        updateModeButton->show();
+        updateModeButton->setEnabled(true);
+    }
+    updateYesButton->setText(QStringLiteral("yes"));
+    updateNoButton->setText(QStringLiteral("no"));
+    updateAskAgainButton->setText(QStringLiteral("ask again next time"));
+    updateYesButton->setEnabled(true);
+    updateNoButton->setEnabled(true);
+    updateAskAgainButton->setEnabled(true);
+    updateYesButton->setToolTip(QString());
+    updateNoButton->setToolTip(QString());
+    updateUpdateOverlayGeometry();
+    setUpdateBackdropBlur(true);
+    updateOverlay->show();
+    updateOverlay->raise();
+}
+
+void MainWindow::startPendingLyricsBuild()
+{
+    if (pendingLyricsBuildTrackIds.isEmpty() || !updateOverlay || !updateOverlayLabel)
+    {
+        hideUpdateOverlay();
+        return;
+    }
+
+    QVector<Track> tracks;
+
+    for (int id : pendingLyricsBuildTrackIds)
+    {
+        const Track* track = library.trackById(id);
+
+        if (track)
+        {
+            Track playable = playableTrack(*track);
+            playable.unsyncedLyrics = track->unsyncedLyrics;
+            playable.durationMs = displayDurationMs(*track);
+            tracks << playable;
+        }
+    }
+
+    pendingLyricsBuildTrackIds.clear();
+
+    if (tracks.isEmpty())
+    {
+        hideUpdateOverlay();
+        return;
+    }
+
+    updateOverlay->setProperty("lyricsBuildPrompt", false);
+    updateOverlay->setProperty("lyricsBuildRunning", true);
+    setLyricsBuildStatusVisible(true);
+
+    if (updateReleaseNotesScroll)
+    {
+        updateReleaseNotesScroll->hide();
+    }
+
+    if (updateDownloadProgress)
+    {
+        updateDownloadProgress->setRange(0, tracks.size() * 2);
+        updateDownloadProgress->setValue(0);
+        updateDownloadProgress->setFormat(QStringLiteral("building lyric cache: %p%"));
+        updateDownloadProgress->show();
+    }
+
+    updateYesButton->hide();
+    updateNoButton->hide();
+    updateAskAgainButton->show();
+    if (updateModeButton)
+    {
+        updateModeButton->hide();
+    }
+    updateAskAgainButton->setText(QStringLiteral("cancel"));
+    updateAskAgainButton->setToolTip(QString());
+    updateAskAgainButton->setEnabled(true);
+    updateUpdateOverlayGeometry();
+
+    auto cancel = std::make_shared<std::atomic_bool>(false);
+    auto progress = std::make_shared<std::atomic_int>(0);
+    lyricsBuildCancel = cancel;
+    lyricsBuildProgressMax = tracks.size() * 2;
+    lyricsBuildProgressValue = 0;
+    auto* progressTimer = new QTimer(this);
+    progressTimer->setInterval(120);
+    QObject::connect(progressTimer, &QTimer::timeout, this, [this, progress] {
+        lyricsBuildProgressValue = progress->load();
+        if (updateDownloadProgress)
+        {
+            updateDownloadProgress->setValue(lyricsBuildProgressValue);
+        }
+        updateLyricsBuildStatusText();
+    });
+    progressTimer->start();
+
+    auto* watcher = new QFutureWatcher<void>(this);
+    const bool useMl = settings ? settings->lyricsUseMl : true;
+    QObject::connect(watcher, &QFutureWatcher<void>::finished, this, [this, watcher, progressTimer, progress, cancel, count = tracks.size()] {
+        watcher->deleteLater();
+        progressTimer->stop();
+        progressTimer->deleteLater();
+        setLyricsBuildStatusVisible(false);
+
+        const bool cancelled = cancel->load();
+
+        if (lyricsBuildCancel == cancel)
+        {
+            lyricsBuildCancel.reset();
+        }
+
+        if (updateOverlay)
+        {
+            updateOverlay->setProperty("lyricsBuildRunning", false);
+        }
+
+        lyricsBuildProgressValue = cancelled ? progress->load() : lyricsBuildProgressMax;
+
+        if (updateDownloadProgress)
+        {
+            updateDownloadProgress->setValue(lyricsBuildProgressValue);
+            updateDownloadProgress->hide();
+            updateDownloadProgress->setRange(0, 100);
+            updateDownloadProgress->setValue(0);
+            updateDownloadProgress->setFormat(QStringLiteral("downloading: %p%"));
+        }
+
+        updateYesButton->show();
+        updateNoButton->show();
+        updateAskAgainButton->show();
+        if (updateModeButton)
+        {
+            updateModeButton->hide();
+        }
+        updateYesButton->setEnabled(false);
+        updateNoButton->setEnabled(false);
+        updateAskAgainButton->setEnabled(false);
+
+        if (updateOverlayLabel)
+        {
+            if (cancelled)
+            {
+                updateOverlayLabel->setText(QStringLiteral("cancelled lyric cache build after %1/%2 track%3").arg(qBound(0, progress->load() / 2, count)).arg(count).arg(count == 1 ? QString() : QStringLiteral("s")));
+            }
+            else
+            {
+                updateOverlayLabel->setText(count == 1 ? QStringLiteral("built lyric cache for 1 track") : QStringLiteral("built lyric cache for %1 tracks").arg(count));
+            }
+        }
+
+        QTimer::singleShot(1400, this, [this] { hideUpdateOverlay(); });
+    });
+    watcher->setFuture(QtConcurrent::run([tracks, useMl, cancel, progress] {
+        for (const Track& track : tracks)
+        {
+            if (cancel->load())
+            {
+                break;
+            }
+
+            progress->fetch_add(1);
+            const QString audioPath = QFileInfo::exists(track.path) ? track.path : QString();
+
+            if (!audioPath.isEmpty() && !track.unsyncedLyrics.trimmed().isEmpty())
+            {
+                LyricsSync::sync(track.unsyncedLyrics, audioPath, track.durationMs, useMl, cancel);
+            }
+
+            progress->fetch_add(1);
+        }
+    }));
 }
 
 Track MainWindow::selectedTrack() const
@@ -4552,12 +5533,14 @@ void MainWindow::resizeEvent(QResizeEvent* event)
     refreshNowPlayingBalance();
     updateFetchingOverlayGeometry();
     updateUpdateOverlayGeometry();
+    refreshAuxiliaryPanelLayout();
     QTimer::singleShot(0, this, [this] {
         updateResponsiveLayout();
         refreshToolButtonLabels();
         refreshNowPlayingBalance();
         updateFetchingOverlayGeometry();
         updateUpdateOverlayGeometry();
+        refreshAuxiliaryPanelLayout();
     });
 }
 
@@ -4690,6 +5673,158 @@ void MainWindow::refreshNowPlayingBalance()
     nowPlaying->updateGeometry();
 }
 
+void MainWindow::syncAuxiliaryTreeColumns(QTreeWidget* tree, int numberColumn, int titleColumn, int durationColumn, int actionColumn)
+{
+    if (!tree || !tree->viewport())
+    {
+        return;
+    }
+
+    QFont baseFont = tracks ? tracks->font() : font();
+
+    if (tree->font() != baseFont)
+    {
+        tree->setFont(baseFont);
+    }
+
+    QFontMetrics metrics(baseFont);
+    const int numberWidth = tracks && numberColumn >= 0 ? qMax(24, tracks->columnWidth(0)) : 0;
+    const int durationWidth = tracks && durationColumn >= 0 ? qMax(metrics.horizontalAdvance(QStringLiteral("88:88")) + 20, tracks->columnWidth(2)) : metrics.horizontalAdvance(QStringLiteral("88:88")) + 20;
+    const int actionWidth = actionColumn >= 0 ? qMax(metrics.horizontalAdvance(QStringLiteral("x")) + 20, tracks ? tracks->columnWidth(3) : 0) : 0;
+
+    auto setWidth = [tree](int column, int width) {
+        if (column < 0)
+        {
+            return;
+        }
+
+        width = qMax(0, width);
+        if (tree->columnWidth(column) != width)
+        {
+            tree->setColumnWidth(column, width);
+        }
+
+        if (tree->header())
+        {
+            tree->header()->resizeSection(column, width);
+        }
+    };
+
+    setWidth(numberColumn, numberWidth);
+    setWidth(durationColumn, durationWidth);
+    setWidth(actionColumn, actionWidth);
+
+    if (titleColumn >= 0)
+    {
+        const int used = numberWidth + (durationColumn >= 0 ? durationWidth : 0) + actionWidth + 8;
+        setWidth(titleColumn, qMax(40, tree->viewport()->width() - used));
+    }
+}
+
+void MainWindow::refreshAuxiliaryPanelLayout()
+{
+    syncAuxiliaryTreeColumns(queue, 0, 1, 2, 3);
+    syncAuxiliaryTreeColumns(playlistTracks, 0, 1, 2, 3);
+    syncAuxiliaryTreeColumns(history, 0, 1, 2, 3);
+    syncAuxiliaryTreeColumns(miscSuggestions, -1, 0, 1, -1);
+
+    if (miscPageWidget && miscPageWidget->layout())
+    {
+        const QList<QWidget*> panels = miscPageWidget->findChildren<QWidget*>(QStringLiteral("toolSubPanel"), Qt::FindChildrenRecursively);
+
+        for (QWidget* panel : panels)
+        {
+            panel->setMinimumHeight(0);
+            panel->setMaximumHeight(QWIDGETSIZE_MAX);
+            panel->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+
+            if (auto* panelLayout = qobject_cast<QVBoxLayout*>(panel->layout()))
+            {
+                panelLayout->setSpacing(6);
+                panelLayout->setContentsMargins(0, 0, 0, 0);
+            }
+
+            QWidget* buttons = panel->findChild<QWidget*>(QStringLiteral("toolSubPanelButtons"));
+            if (!buttons)
+            {
+                continue;
+            }
+
+            auto* grid = qobject_cast<QGridLayout*>(buttons->layout());
+            if (!grid)
+            {
+                continue;
+            }
+
+            const QList<QPushButton*> items = buttons->findChildren<QPushButton*>(QString(), Qt::FindDirectChildrenOnly);
+            if (items.isEmpty())
+            {
+                continue;
+            }
+
+            int required = 0;
+            for (QPushButton* item : items)
+            {
+                QFontMetrics metrics(item->font());
+                required = qMax(required, metrics.horizontalAdvance(item->text()) + 34);
+                item->setMinimumHeight(40);
+                item->setMaximumHeight(40);
+                item->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+            }
+
+            QScrollArea* scroll = panel->findChild<QScrollArea*>(QStringLiteral("miscToolsScroll"));
+            const int scrollWidth = scroll && scroll->viewport() ? scroll->viewport()->width() : buttons->width();
+            const int available = qMax(1, scrollWidth - grid->contentsMargins().left() - grid->contentsMargins().right());
+            const int spacing = 8;
+            int columns = qMax(1, (available + spacing) / qMax(1, required + spacing));
+            columns = qBound(1, columns, qMin(3, items.size()));
+
+            while (columns > 1 && ((available - (columns - 1) * spacing) / columns) < required)
+            {
+                --columns;
+            }
+
+            while (QLayoutItem* item = grid->takeAt(0))
+            {
+                delete item;
+            }
+
+            grid->setSpacing(spacing);
+            for (int i = 0; i < items.size(); ++i)
+            {
+                grid->addWidget(items[i], i / columns, i % columns);
+            }
+
+            const int rows = (items.size() + columns - 1) / columns;
+            for (int row = 0; row <= rows + 1; ++row)
+            {
+                grid->setRowStretch(row, row == rows ? 1 : 0);
+                if (row < rows)
+                {
+                    grid->setRowMinimumHeight(row, 40);
+                }
+            }
+
+            const int rowStep = 40 + spacing;
+            const int bottomPad = scroll && scroll->viewport() ? qMax(0, scroll->viewport()->height() - 40) : 0;
+            grid->setRowMinimumHeight(rows, bottomPad);
+            grid->setRowStretch(rows, 0);
+            const int height = rows * 40 + qMax(0, rows - 1) * spacing + bottomPad;
+            buttons->setMinimumHeight(height);
+            buttons->setMaximumHeight(height);
+            if (scroll && scroll->verticalScrollBar())
+            {
+                scroll->setProperty("miscRowStep", rowStep);
+                scroll->setProperty("miscWheelRemainder", 0);
+                scroll->verticalScrollBar()->setSingleStep(rowStep);
+                scroll->verticalScrollBar()->setPageStep(rowStep);
+            }
+            repolishTree(buttons);
+        }
+    }
+}
+
+
 bool MainWindow::compactAlbumDownloadButtons() const
 {
     const int viewportWidth = albums && albums->viewport() ? albums->viewport()->width() : 0;
@@ -4730,25 +5865,99 @@ void MainWindow::tuneAbsoluteDownloadButton(QPushButton* button, bool downloaded
     const QString text = compact ? small : full;
     const QFontMetrics metrics(font);
     const int targetWidth = compact ? qMax(34, metrics.horizontalAdvance(text) + 24) : qMax(downloaded ? 78 : 92, metrics.horizontalAdvance(text) + 42);
-    button->setFont(font);
-    button->setText(text);
-    button->setToolTip(full);
-    button->setObjectName(QStringLiteral("absoluteDownloadButton"));
-    button->setFixedHeight(qMax(30, metrics.height() + 14));
-    button->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
-    button->setFixedWidth(targetWidth);
-    button->updateGeometry();
+    const int targetHeight = qMax(30, metrics.height() + 14);
+
+    if (button->font() != font)
+    {
+        button->setFont(font);
+    }
+
+    if (button->text() != text)
+    {
+        button->setText(text);
+    }
+
+    if (button->toolTip() != full)
+    {
+        button->setToolTip(full);
+    }
+
+    if (button->objectName() != QStringLiteral("absoluteDownloadButton"))
+    {
+        button->setObjectName(QStringLiteral("absoluteDownloadButton"));
+    }
+
+    if (button->minimumHeight() != targetHeight || button->maximumHeight() != targetHeight)
+    {
+        button->setFixedHeight(targetHeight);
+    }
+
+    if (button->minimumWidth() != targetWidth || button->maximumWidth() != targetWidth)
+    {
+        button->setFixedWidth(targetWidth);
+    }
+
+    if (button->sizePolicy().horizontalPolicy() != QSizePolicy::Fixed || button->sizePolicy().verticalPolicy() != QSizePolicy::Fixed)
+    {
+        button->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    }
 }
 
-void MainWindow::refreshAbsoluteAlbumDownloadButtons()
+void MainWindow::refreshVisibleAlbumIcons()
 {
-    if (!albums)
+    if (!albums || !albums->viewport() || !settings || !settings->showAlbumCovers)
     {
         return;
     }
 
-    const bool absoluteMode = albumSort && albumSort->currentText() == QStringLiteral("absolute incomprehension");
+    if (albumSort && albumSort->currentText() == QStringLiteral("absolute incomprehension"))
+    {
+        return;
+    }
+
+    const QRect activeRect = albums->viewport()->rect().adjusted(0, -96, 0, 96);
+    const int size = qBound(16, settings->albumCoverSize, 96);
+    const QIcon placeholder(noCoverPixmap(size));
+
+    for (int row = 0; row < albums->count(); ++row)
+    {
+        QListWidgetItem* item = albums->item(row);
+
+        if (!item)
+        {
+            continue;
+        }
+
+        const bool shouldLoad = albums->visualItemRect(item).intersects(activeRect);
+        const bool loaded = item->data(Qt::UserRole + 1).toBool();
+
+        if (shouldLoad && !loaded)
+        {
+            const int albumIndex = item->data(Qt::UserRole).toInt();
+
+            if (albumIndex >= 0 && albumIndex < library.albums().size())
+            {
+                item->setIcon(QIcon(albumIconForAlbum(library.albums()[albumIndex])));
+                item->setData(Qt::UserRole + 1, true);
+            }
+        }
+        else if (!shouldLoad && loaded)
+        {
+            item->setIcon(placeholder);
+            item->setData(Qt::UserRole + 1, false);
+        }
+    }
+}
+
+void MainWindow::refreshAbsoluteAlbumDownloadButtons()
+{
+    if (!albums || !albumSort || albumSort->currentText() != QStringLiteral("absolute incomprehension"))
+    {
+        return;
+    }
+
     const int viewportWidth = albums->viewport() ? albums->viewport()->width() : albums->width();
+    bool layoutChanged = false;
 
     for (int rowIndex = 0; rowIndex < albums->count(); ++rowIndex)
     {
@@ -4760,11 +5969,6 @@ void MainWindow::refreshAbsoluteAlbumDownloadButtons()
             continue;
         }
 
-        for (QPushButton* button : row->findChildren<QPushButton*>(QStringLiteral("absoluteDownloadButton")))
-        {
-            tuneAbsoluteDownloadButton(button, button->toolTip() == QStringLiteral("remove"));
-        }
-
         int rowHeight = qMax(row->fontMetrics().height() + 12, 30);
 
         for (QLabel* icon : row->findChildren<QLabel*>(QStringLiteral("absoluteAlbumIcon")))
@@ -4774,15 +5978,29 @@ void MainWindow::refreshAbsoluteAlbumDownloadButtons()
 
         for (QPushButton* button : row->findChildren<QPushButton*>(QStringLiteral("absoluteDownloadButton")))
         {
+            tuneAbsoluteDownloadButton(button, button->toolTip() == QStringLiteral("remove"));
             rowHeight = qMax(rowHeight, button->height() + 6);
         }
 
-        row->setFixedHeight(rowHeight);
-        item->setSizeHint(QSize(qMax(1, viewportWidth), rowHeight));
-        row->updateGeometry();
+        const QSize targetHint(1, rowHeight);
+
+        if (row->minimumHeight() != rowHeight || row->maximumHeight() != rowHeight)
+        {
+            row->setFixedHeight(rowHeight);
+            layoutChanged = true;
+        }
+
+        if (item->sizeHint() != targetHint)
+        {
+            item->setSizeHint(targetHint);
+            layoutChanged = true;
+        }
     }
 
-    albums->doItemsLayout();
+    if (layoutChanged && albums->updatesEnabled())
+    {
+        albums->doItemsLayout();
+    }
 
     for (int rowIndex = 0; rowIndex < albums->count(); ++rowIndex)
     {
@@ -4798,14 +6016,13 @@ void MainWindow::refreshAbsoluteAlbumDownloadButtons()
 
         if (rect.isValid())
         {
-            row->setGeometry(rect);
-            row->raise();
-        }
-    }
+            const QRect targetRect(0, rect.top(), qMax(1, viewportWidth), rect.height());
 
-    if (absoluteMode && albums->viewport())
-    {
-        albums->viewport()->update();
+            if (row->geometry() != targetRect)
+            {
+                row->setGeometry(targetRect);
+            }
+        }
     }
 }
 
@@ -4855,25 +6072,56 @@ void MainWindow::refreshAbsoluteTrackDownloadButtons()
         if (!button)
         {
             button = new QPushButton(viewport);
+            button->setCursor(Qt::ArrowCursor);
             button->setObjectName(QStringLiteral("absoluteDownloadButton"));
             button->setProperty("trackActionButton", true);
             button->setProperty("trackId", id);
-            button->setCursor(Qt::PointingHandCursor);
             QObject::connect(button, &QPushButton::clicked, this, [this, button] {
                 toggleAbsoluteTrackDownload(button->property("trackId").toInt());
             });
         }
 
         tuneAbsoluteDownloadButton(button, remoteTrackDownloaded(*track));
-        button->setProperty("trackId", id);
-        item->setText(3, QString());
-        item->setToolTip(3, button->toolTip());
+
+        if (button->property("trackId").toInt() != id)
+        {
+            button->setProperty("trackId", id);
+        }
+
+        if (!item->text(3).isEmpty())
+        {
+            item->setText(3, QString());
+        }
+
+        if (item->toolTip(3) != button->toolTip())
+        {
+            item->setToolTip(3, button->toolTip());
+        }
 
         const int rowHeight = qMax(tracks->fontMetrics().height() + 12, button->height() + 6);
-        item->setSizeHint(0, QSize(1, rowHeight));
-        item->setSizeHint(1, QSize(1, rowHeight));
-        item->setSizeHint(2, QSize(1, rowHeight));
-        item->setSizeHint(3, QSize(button->width() + 12, rowHeight));
+        const QSize textHint(1, rowHeight);
+        const QSize actionHint(button->width() + 12, rowHeight);
+
+        if (item->sizeHint(0) != textHint)
+        {
+            item->setSizeHint(0, textHint);
+        }
+
+        if (item->sizeHint(1) != textHint)
+        {
+            item->setSizeHint(1, textHint);
+        }
+
+        if (item->sizeHint(2) != textHint)
+        {
+            item->setSizeHint(2, textHint);
+        }
+
+        if (item->sizeHint(3) != actionHint)
+        {
+            item->setSizeHint(3, actionHint);
+        }
+
         actionWidth = qMax(actionWidth, button->width() + 12);
         used.insert(id);
     }
@@ -4886,15 +6134,10 @@ void MainWindow::refreshAbsoluteTrackDownloadButtons()
         }
     }
 
-    if (actionWidth > 0)
+    if (tracks->columnWidth(3) != actionWidth)
     {
         tracks->setColumnWidth(3, actionWidth);
         tracks->header()->resizeSection(3, actionWidth);
-    }
-    else
-    {
-        tracks->setColumnWidth(3, 0);
-        tracks->header()->resizeSection(3, 0);
     }
 
     const int actionLeft = tracks->columnViewportPosition(3);
@@ -4923,7 +6166,10 @@ void MainWindow::refreshAbsoluteTrackDownloadButtons()
 
         if (!match || actionWidth <= 0)
         {
-            button->hide();
+            if (button->isVisible())
+            {
+                button->hide();
+            }
             continue;
         }
 
@@ -4931,18 +6177,26 @@ void MainWindow::refreshAbsoluteTrackDownloadButtons()
 
         if (!rowRect.isValid() || rowRect.bottom() < 0 || rowRect.top() > viewportRect.bottom())
         {
-            button->hide();
+            if (button->isVisible())
+            {
+                button->hide();
+            }
             continue;
         }
 
         const int x = actionLeft + (actionWidth - button->width()) / 2;
         const int y = rowRect.top() + (rowRect.height() - button->height()) / 2;
-        button->setGeometry(x, y, button->width(), button->height());
-        button->show();
-        button->raise();
+        const QRect targetGeometry(x, y, button->width(), button->height());
+        if (button->geometry() != targetGeometry)
+        {
+            button->setGeometry(targetGeometry);
+        }
+        if (!button->isVisible())
+        {
+            button->show();
+            button->raise();
+        }
     }
-
-    viewport->update();
 }
 
 void MainWindow::refreshTrackHeader()
@@ -4958,23 +6212,19 @@ void MainWindow::refreshTrackHeader()
     tracks->header()->setDefaultAlignment(Qt::AlignLeft | Qt::AlignVCenter);
     tracks->headerItem()->setTextAlignment(0, Qt::AlignLeft | Qt::AlignVCenter);
     tracks->headerItem()->setTextAlignment(1, Qt::AlignLeft | Qt::AlignVCenter);
-    tracks->headerItem()->setTextAlignment(2, Qt::AlignLeft | Qt::AlignVCenter);
+    tracks->headerItem()->setTextAlignment(2, Qt::AlignRight | Qt::AlignVCenter);
     tracks->headerItem()->setTextAlignment(3, Qt::AlignLeft | Qt::AlignVCenter);
     refreshAbsoluteTrackDownloadButtons();
-}
 
-void MainWindow::migrateAbsoluteDownloads(const AppSettings& from, const AppSettings& to) const
-{
-    const QString target = downloadDirForSettings(to);
-    QStringList sources;
-    sources << downloadDirForSettings(from);
-    sources << QCoreApplication::applicationDirPath() + QStringLiteral("/cache/absolute/downloads");
-    sources << QCoreApplication::applicationDirPath() + QStringLiteral("/cache/absolute");
+    const int minimumActionWidth = QFontMetrics(tracks->font()).horizontalAdvance(QStringLiteral("x")) + 20;
 
-    for (const QString& source : sources)
+    if (tracks->columnWidth(3) < minimumActionWidth)
     {
-        moveDirectoryContents(source, target);
+        tracks->setColumnWidth(3, minimumActionWidth);
+        tracks->header()->resizeSection(3, minimumActionWidth);
     }
+
+    refreshAuxiliaryPanelLayout();
 }
 
 bool MainWindow::eventFilter(QObject* watched, QEvent* event)
@@ -4989,7 +6239,7 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event)
     {
         const QEvent::Type type = event->type();
 
-        if (type == QEvent::Resize || type == QEvent::Show || type == QEvent::LayoutRequest || type == QEvent::Move || type == QEvent::Polish)
+        if (type == QEvent::Resize || type == QEvent::Show || type == QEvent::StyleChange || type == QEvent::Polish || type == QEvent::PolishRequest || type == QEvent::LayoutRequest)
         {
             if (!property("absoluteAlbumRefreshQueued").toBool())
             {
@@ -5002,8 +6252,7 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event)
                         refreshAbsoluteAlbumDownloadButtons();
                     }
 
-                    refreshToolButtonLabels();
-                    refreshAbsoluteTrackDownloadButtons();
+                    refreshVisibleAlbumIcons();
                 });
             }
         }
@@ -5013,7 +6262,7 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event)
     {
         const QEvent::Type type = event->type();
 
-        if (type == QEvent::Resize || type == QEvent::Show || type == QEvent::LayoutRequest || type == QEvent::Paint || type == QEvent::Wheel)
+        if (type == QEvent::Resize || type == QEvent::Show || type == QEvent::Wheel)
         {
             if (!property("absoluteTrackRefreshQueued").toBool())
             {
@@ -5026,13 +6275,74 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event)
         }
     }
 
-    if (playlistTracks && watched == playlistTracks->viewport())
+
+    if (miscPageWidget && (watched == miscPageWidget || (qobject_cast<QWidget*>(watched) && miscPageWidget->isAncestorOf(qobject_cast<QWidget*>(watched)))))
+    {
+        const QEvent::Type type = event->type();
+        if (type == QEvent::Resize || type == QEvent::Show)
+        {
+            QTimer::singleShot(0, this, &MainWindow::refreshAuxiliaryPanelLayout);
+        }
+        else if (type == QEvent::Wheel)
+        {
+            auto* widget = qobject_cast<QWidget*>(watched);
+            QScrollArea* scroll = widget ? qobject_cast<QScrollArea*>(widget) : nullptr;
+            QWidget* cursor = widget;
+            while (!scroll && cursor)
+            {
+                scroll = qobject_cast<QScrollArea*>(cursor);
+                cursor = cursor->parentWidget();
+            }
+            if (scroll && scroll->objectName() == QStringLiteral("miscToolsScroll") && scroll->verticalScrollBar())
+            {
+                auto* wheel = static_cast<QWheelEvent*>(event);
+                const QPoint degrees = wheel->angleDelta();
+                const QPoint pixels = wheel->pixelDelta();
+                QScrollBar* bar = scroll->verticalScrollBar();
+                const int step = qMax(1, scroll->property("miscRowStep").toInt() > 0 ? scroll->property("miscRowStep").toInt() : bar->singleStep());
+                int delta = degrees.y();
+                int threshold = 120;
+
+                if (delta == 0 && !pixels.isNull())
+                {
+                    delta = pixels.y();
+                    threshold = step;
+                }
+
+                if (delta != 0)
+                {
+                    int remainder = scroll->property("miscWheelRemainder").toInt() + delta;
+                    if (qAbs(remainder) < threshold)
+                    {
+                        scroll->setProperty("miscWheelRemainder", remainder);
+                        return true;
+                    }
+
+                    const int direction = remainder < 0 ? 1 : -1;
+                    remainder += direction > 0 ? threshold : -threshold;
+                    if ((direction > 0 && remainder > 0) || (direction < 0 && remainder < 0))
+                    {
+                        remainder = 0;
+                    }
+                    scroll->setProperty("miscWheelRemainder", remainder);
+                    const int current = bar->value();
+                    const int currentRow = direction > 0 ? current / step : (current + step - 1) / step;
+                    const int maxRow = qMax(0, bar->maximum() / step);
+                    const int nextRow = qBound(0, currentRow + direction, maxRow);
+                    bar->setValue(qMin(bar->maximum(), nextRow * step));
+                    return true;
+                }
+            }
+        }
+    }
+
+    if (queue && watched == queue->viewport())
     {
         if (event->type() == QEvent::DragEnter || event->type() == QEvent::DragMove)
         {
             auto* dragEvent = static_cast<QDragMoveEvent*>(event);
 
-            if (dragEvent->source() == albums || dragEvent->source() == tracks)
+            if (dragEvent->source() == queue || dragEvent->source() == albums || dragEvent->source() == tracks || dragEvent->source() == playlistTracks)
             {
                 dragEvent->acceptProposedAction();
                 return true;
@@ -5042,9 +6352,168 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event)
         {
             auto* dropEvent = static_cast<QDropEvent*>(event);
 
+            if (dropEvent->source() == queue)
+            {
+                QVector<int> indexes = idsFromMimeData(dropEvent->mimeData(), "application/x-r-audio-player-queue-indexes");
+                QVector<Track> currentQueue = player.queue();
+
+                if (!indexes.isEmpty() && !currentQueue.isEmpty())
+                {
+                    std::sort(indexes.begin(), indexes.end());
+                    QVector<Track> moving;
+
+                    for (int i = indexes.size() - 1; i >= 0; --i)
+                    {
+                        const int index = indexes[i];
+
+                        if (index >= 0 && index < currentQueue.size())
+                        {
+                            moving.prepend(currentQueue.takeAt(index));
+                        }
+                    }
+
+                    int target = currentQueue.size();
+
+                    if (QTreeWidgetItem* item = queue->itemAt(dropEvent->position().toPoint()))
+                    {
+                        target = qBound(0, item->data(0, Qt::UserRole).toInt(), currentQueue.size());
+                    }
+
+                    for (int index : indexes)
+                    {
+                        if (index >= 0 && index < target)
+                        {
+                            --target;
+                        }
+                    }
+
+                    target = qBound(0, target, currentQueue.size());
+
+                    for (int i = 0; i < moving.size(); ++i)
+                    {
+                        currentQueue.insert(target + i, moving[i]);
+                    }
+
+                    player.setQueue(currentQueue);
+                }
+
+                dropEvent->acceptProposedAction();
+                return true;
+            }
+
+            if (dropEvent->source() == albums || dropEvent->source() == tracks || dropEvent->source() == playlistTracks)
+            {
+                for (const Track& track : tracksFromPlaylistDrop(dropEvent))
+                {
+                    player.enqueue(playableTrack(track));
+                }
+
+                dropEvent->acceptProposedAction();
+                return true;
+            }
+        }
+    }
+
+    if (playlistTracks && watched == playlistTracks->viewport())
+    {
+        if (event->type() == QEvent::DragEnter || event->type() == QEvent::DragMove)
+        {
+            auto* dragEvent = static_cast<QDragMoveEvent*>(event);
+
+            if (dragEvent->source() == albums || dragEvent->source() == tracks || dragEvent->source() == playlistTracks)
+            {
+                static_cast<PlaylistTrackTreeWidget*>(playlistTracks)->setHintText(QStringLiteral("drag here"));
+                dragEvent->acceptProposedAction();
+                return true;
+            }
+        }
+        else if (event->type() == QEvent::DragLeave)
+        {
+            static_cast<PlaylistTrackTreeWidget*>(playlistTracks)->setHintText(selectedPlaylistPath().isEmpty() ? QStringLiteral("drag here") : QStringLiteral("[empty]"));
+        }
+        else if (event->type() == QEvent::Drop)
+        {
+            auto* dropEvent = static_cast<QDropEvent*>(event);
+
+            if (dropEvent->source() == playlistTracks)
+            {
+                QVector<int> indexes = idsFromMimeData(dropEvent->mimeData(), "application/x-r-audio-player-playlist-indexes");
+                QStringList lines;
+                const QString path = selectedPlaylistPath();
+                QFile readFile(path);
+
+                if (!indexes.isEmpty() && readFile.open(QIODevice::ReadOnly | QIODevice::Text))
+                {
+                    while (!readFile.atEnd())
+                    {
+                        const QString line = QString::fromUtf8(readFile.readLine()).trimmed();
+
+                        if (!line.isEmpty() && !line.startsWith(QLatin1Char('#')))
+                        {
+                            lines << line;
+                        }
+                    }
+
+                    std::sort(indexes.begin(), indexes.end());
+                    indexes.erase(std::unique(indexes.begin(), indexes.end()), indexes.end());
+                    QStringList moving;
+
+                    for (int i = indexes.size() - 1; i >= 0; --i)
+                    {
+                        const int index = indexes[i];
+
+                        if (index >= 0 && index < lines.size())
+                        {
+                            moving.prepend(lines.takeAt(index));
+                        }
+                    }
+
+                    int target = lines.size();
+
+                    if (QTreeWidgetItem* item = playlistTracks->itemAt(dropEvent->position().toPoint()))
+                    {
+                        target = qBound(0, playlistTracks->indexOfTopLevelItem(item), lines.size());
+                    }
+
+                    for (int index : indexes)
+                    {
+                        if (index >= 0 && index < target)
+                        {
+                            --target;
+                        }
+                    }
+
+                    target = qBound(0, target, lines.size());
+
+                    for (int i = 0; i < moving.size(); ++i)
+                    {
+                        lines.insert(target + i, moving[i]);
+                    }
+
+                    QFile writeFile(path);
+
+                    if (writeFile.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text))
+                    {
+                        writeFile.write("#EXTM3U\n");
+
+                        for (const QString& line : lines)
+                        {
+                            writeFile.write(line.toUtf8());
+                            writeFile.write("\n");
+                        }
+                    }
+
+                    populatePlaylistTracks();
+                }
+
+                dropEvent->acceptProposedAction();
+                return true;
+            }
+
             if (dropEvent->source() == albums || dropEvent->source() == tracks)
             {
                 appendTracksToSelectedPlaylist(tracksFromPlaylistDrop(dropEvent));
+                static_cast<PlaylistTrackTreeWidget*>(playlistTracks)->setHintText(selectedPlaylistPath().isEmpty() ? QStringLiteral("drag here") : QStringLiteral("[empty]"));
                 dropEvent->acceptProposedAction();
                 return true;
             }
@@ -5072,17 +6541,51 @@ void MainWindow::playSelectedOrToggle()
 
     if (id >= 0 && id != currentTrackId)
     {
-        playTrackId(id);
+        if (settings && settings->preferPauseOverPlay && currentTrackId >= 0)
+        {
+            if (player.state() == PlaybackEngine::State::Playing)
+            {
+                player.pause();
+                refreshPlayPauseButton();
+                return;
+            }
+
+            if (player.state() == PlaybackEngine::State::Paused)
+            {
+                player.resume();
+                refreshPlayPauseButton();
+                return;
+            }
+        }
+
+        playTrackId(id, true, true);
         return;
     }
 
     if (id < 0 && selectedAlbumIndex >= 0)
     {
-        const QVector<int> ids = library.searchTracksInAlbum(selectedAlbumIndex, QString());
+        const QVector<int> ids = library.searchTracksInAlbum(selectedAlbumIndex, QString(), settings && settings->extendedSearch);
 
         if (!ids.isEmpty() && ids.first() != currentTrackId)
         {
-            playTrackId(ids.first());
+            if (settings && settings->preferPauseOverPlay && currentTrackId >= 0)
+            {
+                if (player.state() == PlaybackEngine::State::Playing)
+                {
+                    player.pause();
+                    refreshPlayPauseButton();
+                    return;
+                }
+
+                if (player.state() == PlaybackEngine::State::Paused)
+                {
+                    player.resume();
+                    refreshPlayPauseButton();
+                    return;
+                }
+            }
+
+            playTrackId(ids.first(), true, true);
             return;
         }
     }
@@ -5097,362 +6600,6 @@ void MainWindow::playSelectedOrToggle()
 }
 
 
-
-QVector<Track> MainWindow::tracksFromPlaylistDrop(const QDropEvent* event) const
-{
-    QVector<Track> result;
-    QSet<int> seen;
-
-    const auto appendTrack = [&](int id) {
-        const Track* track = library.trackById(id);
-
-        if (track && !seen.contains(id))
-        {
-            result << *track;
-            seen.insert(id);
-        }
-    };
-
-    const auto appendAlbum = [&](int albumIndex) {
-        if (albumIndex < 0 || albumIndex >= library.albums().size())
-        {
-            return;
-        }
-
-        for (int id : library.searchTracksInAlbum(albumIndex, QString()))
-        {
-            appendTrack(id);
-        }
-    };
-
-    const QMimeData* mime = event ? event->mimeData() : nullptr;
-
-    for (int id : idsFromMimeData(mime, "application/x-r-audio-player-tracks"))
-    {
-        appendTrack(id);
-    }
-
-    if (!result.isEmpty())
-    {
-        return result;
-    }
-
-    for (int albumIndex : idsFromMimeData(mime, "application/x-r-audio-player-albums"))
-    {
-        appendAlbum(albumIndex);
-    }
-
-    if (!result.isEmpty())
-    {
-        return result;
-    }
-
-    if (event && event->source() == tracks)
-    {
-        for (int id : orderedSelectedTrackIds())
-        {
-            appendTrack(id);
-        }
-    }
-    else if (event && event->source() == albums)
-    {
-        for (int albumIndex : orderedSelectedAlbumIndexes())
-        {
-            appendAlbum(albumIndex);
-        }
-    }
-
-    return result;
-}
-
-QVector<int> MainWindow::orderedSelectedTrackIds() const
-{
-    QVector<int> result;
-    QSet<int> selected;
-
-    if (!tracks)
-    {
-        return result;
-    }
-
-    for (QTreeWidgetItem* item : tracks->selectedItems())
-    {
-        selected.insert(item->data(0, Qt::UserRole).toInt());
-    }
-
-    for (int id : selectedTrackOrder)
-    {
-        if (selected.contains(id) && !result.contains(id))
-        {
-            result << id;
-        }
-    }
-
-    for (int row = 0; row < tracks->topLevelItemCount(); ++row)
-    {
-        QTreeWidgetItem* item = tracks->topLevelItem(row);
-        const int id = item ? item->data(0, Qt::UserRole).toInt() : -1;
-
-        if (selected.contains(id) && !result.contains(id))
-        {
-            result << id;
-        }
-    }
-
-    return result;
-}
-
-QVector<int> MainWindow::orderedSelectedAlbumIndexes() const
-{
-    QVector<int> result;
-    QSet<int> selected;
-
-    if (!albums)
-    {
-        return result;
-    }
-
-    for (QListWidgetItem* item : albums->selectedItems())
-    {
-        selected.insert(item->data(Qt::UserRole).toInt());
-    }
-
-    for (int index : selectedAlbumOrder)
-    {
-        if (selected.contains(index) && !result.contains(index))
-        {
-            result << index;
-        }
-    }
-
-    for (int row = 0; row < albums->count(); ++row)
-    {
-        QListWidgetItem* item = albums->item(row);
-        const int index = item ? item->data(Qt::UserRole).toInt() : -1;
-
-        if (selected.contains(index) && !result.contains(index))
-        {
-            result << index;
-        }
-    }
-
-    return result;
-}
-
-QVector<Track> MainWindow::selectedPlaylistSourceTracks() const
-{
-    QVector<Track> result;
-    QSet<int> seen;
-
-    for (int albumIndex : orderedSelectedAlbumIndexes())
-    {
-        if (albumIndex < 0 || albumIndex >= library.albums().size())
-        {
-            continue;
-        }
-
-        for (int id : library.searchTracksInAlbum(albumIndex, QString()))
-        {
-            const Track* track = library.trackById(id);
-
-            if (track && !seen.contains(id))
-            {
-                result << *track;
-                seen.insert(id);
-            }
-        }
-    }
-
-    for (int id : orderedSelectedTrackIds())
-    {
-        const Track* track = library.trackById(id);
-
-        if (track && !seen.contains(id))
-        {
-            result << *track;
-            seen.insert(id);
-        }
-    }
-
-    return result;
-}
-
-void MainWindow::appendTracksToSelectedPlaylist(const QVector<Track>& tracksToAdd)
-{
-    if (tracksToAdd.isEmpty())
-    {
-        return;
-    }
-
-    const QString path = selectedPlaylistPath();
-
-    if (path.isEmpty())
-    {
-        return;
-    }
-
-    QSet<QString> existing;
-    QFile readFile(path);
-
-    if (readFile.open(QIODevice::ReadOnly | QIODevice::Text))
-    {
-        while (!readFile.atEnd())
-        {
-            const QString line = QString::fromUtf8(readFile.readLine()).trimmed();
-
-            if (!line.isEmpty() && !line.startsWith(QLatin1Char('#')))
-            {
-                existing.insert(line);
-            }
-        }
-    }
-
-    QFile file(path);
-
-    if (!file.open(QIODevice::Append | QIODevice::Text))
-    {
-        return;
-    }
-
-    for (const Track& track : tracksToAdd)
-    {
-        if (track.path.isEmpty() || existing.contains(track.path))
-        {
-            continue;
-        }
-
-        file.write(track.path.toUtf8());
-        file.write("\n");
-        existing.insert(track.path);
-    }
-
-    file.flush();
-    file.close();
-    populatePlaylistTracks();
-}
-
-void MainWindow::playTracks(const QVector<Track>& items)
-{
-    if (items.isEmpty())
-    {
-        return;
-    }
-
-    player.clearQueue();
-    playTrackId(items.first().id, false);
-
-    for (int i = 1; i < items.size(); ++i)
-    {
-        enqueueTrackId(items[i].id, false);
-    }
-}
-
-QString MainWindow::playlistDir() const
-{
-    const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + QStringLiteral("/playlists");
-    QDir().mkpath(dir);
-    return dir;
-}
-
-QString MainWindow::selectedPlaylistPath() const
-{
-    if (!playlists || playlists->currentText().isEmpty())
-    {
-        return {};
-    }
-
-    return QDir(playlistDir()).filePath(playlists->currentText() + QStringLiteral(".m3u8"));
-}
-
-Track MainWindow::trackForPath(const QString& path) const
-{
-    const QString canonical = QFileInfo(path).canonicalFilePath();
-
-    for (const Track& track : library.tracks())
-    {
-        const QString trackCanonical = QFileInfo(track.path).canonicalFilePath();
-
-        if ((!canonical.isEmpty() && canonical == trackCanonical) || track.path == path)
-        {
-            return track;
-        }
-    }
-
-    return {};
-}
-
-void MainWindow::populatePlaylists()
-{
-    if (!playlists)
-    {
-        return;
-    }
-
-    const QString keep = playlists->currentText();
-    const QSignalBlocker block(playlists);
-    playlists->clear();
-    QDir dir(playlistDir());
-    const QFileInfoList files = dir.entryInfoList({ QStringLiteral("*.m3u"), QStringLiteral("*.m3u8") }, QDir::Files, QDir::Name);
-
-    for (const QFileInfo& file : files)
-    {
-        playlists->addItem(file.completeBaseName());
-    }
-
-    const int index = playlists->findText(keep);
-
-    if (index >= 0)
-    {
-        playlists->setCurrentIndex(index);
-    }
-
-    populatePlaylistTracks();
-}
-
-void MainWindow::populatePlaylistTracks()
-{
-    if (!playlistTracks)
-    {
-        return;
-    }
-
-    playlistTracks->setUpdatesEnabled(false);
-    playlistTracks->clear();
-    QFile file(selectedPlaylistPath());
-
-    if (!file.open(QIODevice::ReadOnly | QIODevice::Text))
-    {
-        playlistTracks->setUpdatesEnabled(true);
-        playlistTracks->viewport()->update();
-        return;
-    }
-
-    while (!file.atEnd())
-    {
-        const QString line = QString::fromUtf8(file.readLine()).trimmed();
-
-        if (line.isEmpty() || line.startsWith(QLatin1Char('#')))
-        {
-            continue;
-        }
-
-        const Track track = trackForPath(line);
-
-        if (track.id < 0)
-        {
-            continue;
-        }
-
-        auto* item = new QTreeWidgetItem(playlistTracks);
-        item->setText(0, QStringLiteral("%1 - %2").arg(track.displayArtist(), track.title));
-        item->setText(1, formatDuration(displayDurationMs(track)));
-        item->setData(0, Qt::UserRole, track.id);
-    }
-
-    playlistTracks->setUpdatesEnabled(true);
-    playlistTracks->viewport()->update();
-    playlistTracks->updateGeometry();
-}
 
 void MainWindow::refreshToolButtonLabels()
 {
@@ -5561,173 +6708,6 @@ void MainWindow::refreshToolButtonLabels()
     }
 }
 
-void MainWindow::createPlaylist()
-{
-    QDialog dialog(this);
-    dialog.setWindowTitle(QStringLiteral("playlist"));
-    auto* layout = new QVBoxLayout(&dialog);
-    auto* name = new QLineEdit(&dialog);
-    name->setPlaceholderText(QStringLiteral("playlist name"));
-    name->setText(QStringLiteral("new playlist"));
-    auto* includeCurrent = new QCheckBox(QStringLiteral("add current track or queue"), &dialog);
-    includeCurrent->setProperty("readable", true);
-    includeCurrent->setChecked(true);
-    auto* hint = new QLabel(QStringLiteral("create an empty playlist, or start it from the current queue/current track"), &dialog);
-    hint->setWordWrap(true);
-    hint->setProperty("formSignifier", true);
-    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
-    buttons->button(QDialogButtonBox::Ok)->setText(QStringLiteral("create"));
-    buttons->button(QDialogButtonBox::Cancel)->setText(QStringLiteral("cancel"));
-    layout->addWidget(hint);
-    layout->addWidget(name);
-    layout->addWidget(includeCurrent);
-    layout->addWidget(buttons);
-    QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
-    QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-    refreshBackground(&dialog);
-
-    if (dialog.exec() != QDialog::Accepted)
-    {
-        return;
-    }
-
-    const QString playlistName = name->text().trimmed();
-
-    if (playlistName.isEmpty())
-    {
-        return;
-    }
-
-    QFile file(QDir(playlistDir()).filePath(playlistName + QStringLiteral(".m3u8")));
-
-    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text))
-    {
-        QMessageBox::warning(this, QStringLiteral("playlist"), QStringLiteral("could not create playlist"));
-        return;
-    }
-
-    file.write("#EXTM3U\n");
-
-    if (includeCurrent->isChecked())
-    {
-        QVector<Track> items = player.queue();
-
-        if (items.isEmpty() && !player.currentTrack().path.isEmpty())
-        {
-            items << player.currentTrack();
-        }
-
-        for (const Track& track : items)
-        {
-            file.write(track.path.toUtf8());
-            file.write("\n");
-        }
-    }
-
-    file.flush();
-    file.close();
-    populatePlaylists();
-    const int index = playlists->findText(playlistName);
-
-    if (index >= 0)
-    {
-        playlists->setCurrentIndex(index);
-        populatePlaylistTracks();
-    }
-}
-
-void MainWindow::saveQueueAsPlaylist()
-{
-    QVector<Track> items = selectedPlaylistSourceTracks();
-
-    if (items.isEmpty())
-    {
-        items = player.queue();
-    }
-
-    if (items.isEmpty() && !player.currentTrack().path.isEmpty())
-    {
-        items << player.currentTrack();
-    }
-
-    bool ok = false;
-    const QString suggested = playlists && !playlists->currentText().isEmpty() ? playlists->currentText() : QStringLiteral("new playlist");
-    const QString name = QInputDialog::getText(this, QStringLiteral("playlist"), QStringLiteral("playlist name"), QLineEdit::Normal, suggested, &ok).trimmed();
-
-    if (!ok || name.isEmpty())
-    {
-        return;
-    }
-
-    QFile file(QDir(playlistDir()).filePath(name + QStringLiteral(".m3u8")));
-
-    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text))
-    {
-        QMessageBox::warning(this, QStringLiteral("playlist"), QStringLiteral("could not save playlist"));
-        return;
-    }
-
-    file.write("#EXTM3U\n");
-
-    for (const Track& track : items)
-    {
-        file.write(track.path.toUtf8());
-        file.write("\n");
-    }
-
-    file.flush();
-    file.close();
-    populatePlaylists();
-    const int index = playlists->findText(name);
-
-    if (index >= 0)
-    {
-        playlists->setCurrentIndex(index);
-        populatePlaylistTracks();
-    }
-}
-
-void MainWindow::loadSelectedPlaylist()
-{
-    QFile file(selectedPlaylistPath());
-
-    if (!file.open(QIODevice::ReadOnly | QIODevice::Text))
-    {
-        return;
-    }
-
-    QVector<Track> items;
-
-    while (!file.atEnd())
-    {
-        const QString line = QString::fromUtf8(file.readLine()).trimmed();
-
-        if (line.isEmpty() || line.startsWith(QLatin1Char('#')))
-        {
-            continue;
-        }
-
-        const Track track = trackForPath(line);
-
-        if (track.id >= 0)
-        {
-            items << track;
-        }
-    }
-
-    playTracks(items);
-}
-
-void MainWindow::deleteSelectedPlaylist()
-{
-    const QString path = selectedPlaylistPath();
-
-    if (!path.isEmpty())
-    {
-        QFile::remove(path);
-        populatePlaylists();
-    }
-}
 
 void MainWindow::initDriveWatcher()
 {

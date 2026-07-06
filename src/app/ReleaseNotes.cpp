@@ -37,7 +37,7 @@ QVector<ReleaseNoteItem> parseReleaseNotes(const QJsonArray& array)
     std::sort(notes.begin(), notes.end(), [](const ReleaseNoteItem& a, const ReleaseNoteItem& b) {
         if (a.date.isValid() && b.date.isValid() && a.date != b.date)
         {
-            return a.date < b.date;
+            return a.date > b.date;
         }
 
         if (a.date.isValid() != b.date.isValid())
@@ -45,7 +45,7 @@ QVector<ReleaseNoteItem> parseReleaseNotes(const QJsonArray& array)
             return a.date.isValid();
         }
 
-        return QString::localeAwareCompare(a.tag, b.tag) < 0;
+        return QString::localeAwareCompare(a.tag, b.tag) > 0;
     });
 
     return notes;

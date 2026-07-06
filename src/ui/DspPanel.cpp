@@ -3,7 +3,9 @@
 #include <array>
 #include <QGridLayout>
 #include <QHBoxLayout>
+#include <QSizePolicy>
 #include <QSignalBlocker>
+#include <QList>
 #include <QVBoxLayout>
 #include <QtAlgorithms>
 
@@ -75,22 +77,25 @@ DspPanel::DspPanel(QWidget* parent) : QWidget(parent)
     bassBoostValue->setProperty("dspText", true);
     trebleBoostValue->setProperty("dspText", true);
 
+    setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(8);
     layout->addWidget(enabled);
     auto* quickToggles = new QWidget(this);
-    auto* quickLayout = new QHBoxLayout(quickToggles);
+    auto* quickLayout = new QGridLayout(quickToggles);
     quickLayout->setContentsMargins(0, 0, 0, 0);
-    quickLayout->setSpacing(6);
-    quickLayout->addWidget(limiter);
-    quickLayout->addWidget(softClip);
-    quickLayout->addWidget(mono);
-    quickLayout->addWidget(invertPolarity);
-    quickLayout->addWidget(swapChannels);
-    quickLayout->addWidget(vocalCut);
-    quickLayout->addWidget(dcBlock);
-    quickLayout->addStretch(1);
+    quickLayout->setHorizontalSpacing(6);
+    quickLayout->setVerticalSpacing(4);
+    QList<QCheckBox*> toggles = { limiter, softClip, mono, invertPolarity, swapChannels, vocalCut, dcBlock };
+    for (int i = 0; i < toggles.size(); ++i)
+    {
+        quickLayout->addWidget(toggles[i], i / 3, i % 3);
+    }
+    for (int column = 0; column < 3; ++column)
+    {
+        quickLayout->setColumnStretch(column, 1);
+    }
     layout->addWidget(quickToggles);
     layout->addWidget(row(QStringLiteral("preamp"), preamp, preampValue));
     layout->addWidget(row(QStringLiteral("drive"), drive, driveValue));
@@ -117,7 +122,7 @@ DspPanel::DspPanel(QWidget* parent) : QWidget(parent)
         eqLayout->addWidget(bandLabel, i, 0);
         eqLayout->addWidget(s, i, 1);
         eqLayout->addWidget(v, i, 2);
-        v->setMinimumWidth(56);
+        v->setMinimumWidth(42);
         v->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
     }
 
@@ -165,6 +170,7 @@ QSlider* DspPanel::slider(int min, int max)
 {
     auto* s = new QSlider(Qt::Horizontal, this);
     s->setProperty("dspPlain", true);
+    s->setMinimumWidth(20);
     s->setRange(min, max);
     s->setValue(0);
     return s;
@@ -176,12 +182,15 @@ QWidget* DspPanel::row(const QString& title, QSlider* slider, QLabel* value)
     auto* layout = new QGridLayout(host);
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setColumnStretch(1, 1);
+    layout->setColumnMinimumWidth(0, 0);
     auto* titleLabel = new QLabel(title, host);
     titleLabel->setProperty("dspText", true);
+    titleLabel->setMinimumWidth(0);
+    titleLabel->setSizePolicy(QSizePolicy::Minimum, QSizePolicy::Preferred);
     layout->addWidget(titleLabel, 0, 0);
     layout->addWidget(slider, 0, 1);
     layout->addWidget(value, 0, 2);
-    value->setMinimumWidth(56);
+    value->setMinimumWidth(42);
     value->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
     return host;
 }

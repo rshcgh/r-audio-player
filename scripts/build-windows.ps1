@@ -3,6 +3,7 @@ param(
     [switch]$NoAutoDeps,
     [switch]$BootstrapVcpkg,
     [switch]$Package,
+    [switch]$NoLyricsyncMl,
     [string]$QtRoot
 )
 $ErrorActionPreference = "Stop"
@@ -79,7 +80,7 @@ function Clear-UnneededRuntimeFiles {
     if (-not (Test-Path $ReleaseDir)) {
         return
     }
-    $KeepDllRegex = '^(Qt6.*\.dll|tag\.dll|z\.dll|av.*-[0-9]+\.dll|swresample-[0-9]+\.dll|D3Dcompiler_47\.dll|dxcompiler\.dll|dxil\.dll|opengl32sw\.dll)$'
+    $KeepDllRegex = '^(r_cd_ripper\.dll|Qt6.*\.dll|tag\.dll|z\.dll|av.*-[0-9]+\.dll|swresample-[0-9]+\.dll|D3Dcompiler_47\.dll|dxcompiler\.dll|dxil\.dll|opengl32sw\.dll)$'
     Get-ChildItem $ReleaseDir -File -Filter *.dll -ErrorAction SilentlyContinue | Where-Object { $_.Name -notmatch $KeepDllRegex } | Remove-Item -Force -ErrorAction SilentlyContinue
 }
 
@@ -137,11 +138,26 @@ try {
         throw "missing vcpkg dependencies: $($MissingDeps -join ', '); run .\scripts\build-windows.ps1 -installdeps once, already-installed packages are reused from vcpkg_installed & the binary cache"
     }
     Clear-UnneededRuntimeFiles $RepoRoot
-    cmake --preset windows-vs-vcpkg -DVCPKG_MANIFEST_INSTALL=OFF -DCMAKE_DISABLE_FIND_PACKAGE_WrapVulkanHeaders=ON -Wno-dev -Wno-unused-cli
+    $CMakeArgs = @(
+        "--preset", "windows-vs-vcpkg",
+        "-DVCPKG_MANIFEST_INSTALL=OFF",
+        "-DCMAKE_DISABLE_FIND_PACKAGE_WrapVulkanHeaders=ON",
+        "-Wno-dev",
+        "-Wno-unused-cli"
+    )
+    if ($NoLyricsyncMl) {
+        $CMakeArgs += "-DR_AUDIO_PLAYER_BUNDLE_LYRICSYNC_ML=OFF"
+        $CMakeArgs += "-DR_AUDIO_PLAYER_SETUP_LYRICSYNC_ML_AFTER_BUILD=OFF"
+    }
+    cmake @CMakeArgs
     cmake --build --preset windows-vs-vcpkg
     Clear-UnneededRuntimeFiles $RepoRoot
     if ($Package) {
-        & (Join-Path $RepoRoot "scripts\package-windows.ps1")
+        $PackageArgs = @{}
+        if ($NoLyricsyncMl) {
+            $PackageArgs["NoLyricsyncMl"] = $true
+        }
+        & (Join-Path $RepoRoot "scripts\package-windows.ps1") @PackageArgs
     }
 }
 finally {
