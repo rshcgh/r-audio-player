@@ -1,4 +1,5 @@
 #include "ui/MainWindow.h"
+#include "app/BackgroundImage.h"
 
 #include "app/Skin.h"
 #include "cd/RipCore.h"
@@ -334,11 +335,6 @@ void MainWindow::fetchCdAudio()
 
         library.setCdTracks(tracks);
         setAbsoluteFetching(false);
-
-        if (albumSort && albumSort->currentText() == QStringLiteral("cd"))
-        {
-            populateAlbums();
-        }
     });
     watcher->setFuture(QtConcurrent::run([this] { return probeCdAudio(); }));
 }
@@ -350,7 +346,7 @@ void MainWindow::ripCd()
     dialog.resize(520, 420);
     dialog.setObjectName(QStringLiteral("ripCdDialog"));
     dialog.setAttribute(Qt::WA_StyledBackground, true);
-    const bool ripBackgroundActive = !settings->backgroundImagePath.isEmpty() && QFileInfo::exists(settings->backgroundImagePath);
+    const bool ripBackgroundActive = BackgroundImage::isActive(settings->backgroundImagePath);
     const QString ripStyleSheet = SkinManager::styleSheet(SkinManager::load(settings->skinName), ripBackgroundActive);
     dialog.setStyleSheet(ripStyleSheet);
     auto* rootLayout = new QVBoxLayout(&dialog);
@@ -808,4 +804,3 @@ void MainWindow::ejectCd()
         QMessageBox::warning(this, QStringLiteral("cd"), QStringLiteral("could not eject cd drive"));
     }
 }
-

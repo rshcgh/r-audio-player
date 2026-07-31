@@ -7,6 +7,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QFutureWatcher>
 #include <QHash>
 #include <QImage>
 #include <QImageReader>
@@ -14,8 +15,10 @@
 #include <QNetworkRequest>
 #include <QPair>
 #include <QRegularExpression>
+#include <QSaveFile>
 #include <QSettings>
 #include <QUrl>
+#include <QtConcurrent>
 
 #include <algorithm>
 #include <memory>
@@ -303,7 +306,12 @@ void MainWindow::requestCoverCache(const QString& url)
             refreshCurrentTrackPresentation();
         }
 
-        populateAlbums();
+        if (albums)
+        {
+            albums->setProperty("visibleAlbumIconSignature", QString());
+        }
+
+        refreshVisibleAlbumIcons();
 
         if (pendingAudioDownloads.isEmpty() && pendingCoverDownloads.isEmpty())
         {
@@ -389,8 +397,7 @@ void MainWindow::downloadAbsoluteTrack(int id, bool showOverlay)
 
     if (QFileInfo::exists(target) || pendingAudioDownloads.contains(track->path))
     {
-        populateTracks(selectedAlbumIndex);
-        populateAlbums();
+        scheduleAbsoluteDownloadRefresh();
         return;
     }
 
@@ -403,27 +410,56 @@ void MainWindow::downloadAbsoluteTrack(int id, bool showOverlay)
 
     QNetworkRequest request{QUrl(track->path)};
     request.setRawHeader("User-Agent", "r audio player");
+    auto output = std::make_shared<QSaveFile>(target);
+
+    if (!output->open(QIODevice::WriteOnly))
+    {
+        pendingAudioDownloads.remove(track->path);
+        scheduleAbsoluteDownloadRefresh();
+        return;
+    }
+
+    auto writeFailed = std::make_shared<bool>(false);
     QNetworkReply* reply = network.get(request);
-    QObject::connect(reply, &QNetworkReply::finished, this, [this, reply, url = track->path, target] {
-        pendingAudioDownloads.remove(url);
-        const QByteArray bytes = reply->readAll();
-        reply->deleteLater();
+    QObject::connect(reply, &QIODevice::readyRead, this, [reply, output, writeFailed] {
+        const QByteArray chunk = reply->readAll();
 
-        if (!bytes.isEmpty())
+        if (!chunk.isEmpty() && output->write(chunk) != chunk.size())
         {
-            QFile file(target);
+            *writeFailed = true;
+        }
+    });
+    QObject::connect(reply, &QNetworkReply::finished, this, [this, reply, output, writeFailed, url = track->path, target] {
+        pendingAudioDownloads.remove(url);
+        const QByteArray tail = reply->readAll();
 
-            if (file.open(QIODevice::WriteOnly))
-            {
-                file.write(bytes);
-                file.close();
-                const DecodedAudio decoded = AudioDecoder::decode(target);
-                saveRemoteTrackDuration(url, decoded.durationMs());
-            }
+        if (!tail.isEmpty() && output->write(tail) != tail.size())
+        {
+            *writeFailed = true;
         }
 
-        populateTracks(selectedAlbumIndex);
-        populateAlbums();
+        const bool downloaded = reply->error() == QNetworkReply::NoError && !*writeFailed && output->commit();
+
+        if (!downloaded)
+        {
+            output->cancelWriting();
+        }
+
+        reply->deleteLater();
+
+        if (downloaded)
+        {
+            auto* watcher = new QFutureWatcher<qint64>(this);
+            QObject::connect(watcher, &QFutureWatcher<qint64>::finished, this, [this, watcher, url] {
+                saveRemoteTrackDuration(url, watcher->result());
+                watcher->deleteLater();
+            });
+            watcher->setFuture(QtConcurrent::run([target] {
+                return AudioDecoder::decode(target).durationMs();
+            }));
+        }
+
+        scheduleAbsoluteDownloadRefresh();
 
         if (pendingAudioDownloads.isEmpty() && pendingCoverDownloads.isEmpty())
         {
@@ -451,8 +487,7 @@ void MainWindow::removeAbsoluteTrackDownload(int id)
         }
     }
 
-    populateTracks(selectedAlbumIndex);
-    populateAlbums();
+    scheduleAbsoluteDownloadRefresh();
 }
 
 void MainWindow::toggleAbsoluteTrackDownload(int id)
@@ -516,7 +551,12 @@ void MainWindow::downloadAbsoluteAlbum(int albumIndex)
                 }
             }
 
-            populateAlbums();
+            if (albums)
+            {
+                albums->setProperty("visibleAlbumIconSignature", QString());
+            }
+
+            refreshVisibleAlbumIcons();
 
             if (pendingAudioDownloads.isEmpty() && pendingCoverDownloads.isEmpty())
             {
@@ -525,8 +565,7 @@ void MainWindow::downloadAbsoluteAlbum(int albumIndex)
         });
     }
 
-    populateTracks(selectedAlbumIndex);
-    populateAlbums();
+    scheduleAbsoluteDownloadRefresh();
 
     if (pendingAudioDownloads.isEmpty() && pendingCoverDownloads.isEmpty())
     {
@@ -558,8 +597,7 @@ void MainWindow::removeAbsoluteAlbumDownload(int albumIndex)
         QFile::remove(fullCoverPathForUrl(album.coverPath));
     }
 
-    populateTracks(selectedAlbumIndex);
-    populateAlbums();
+    scheduleAbsoluteDownloadRefresh();
 }
 
 void MainWindow::toggleAbsoluteAlbumDownload(int albumIndex)
@@ -586,7 +624,6 @@ void MainWindow::fetchAbsoluteAudio()
     const int token = ++absoluteFetchGeneration;
     setAbsoluteFetching(true);
     library.setRemoteTracks({});
-    populateAlbums();
     QNetworkRequest request{QUrl(QStringLiteral("https://absoluteincomprehension.com/audio"))};
     request.setRawHeader("User-Agent", "r audio player");
     QNetworkReply* indexReply = network.get(request);

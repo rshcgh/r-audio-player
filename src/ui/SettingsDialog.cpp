@@ -1,4 +1,5 @@
 #include "ui/SettingsDialog.h"
+#include "app/BackgroundImage.h"
 #include "app/PortablePaths.h"
 
 #include <QAbstractButton>
@@ -43,6 +44,7 @@
 #include <QTextBrowser>
 #include <QTextEdit>
 #include <QTextStream>
+#include <QTimer>
 #include <QUrlQuery>
 #include <QVBoxLayout>
 
@@ -51,6 +53,7 @@
 #include "app/ReleaseNotes.h"
 #include "app/Skin.h"
 #include "audio/LyricsSync.h"
+#include "audio/PlaybackEngine.h"
 
 namespace
 {
@@ -507,7 +510,7 @@ namespace
         }
 
         const Skin skin = SkinManager::load(settings.skinName);
-        const bool backgroundActive = !settings.backgroundImagePath.isEmpty() && QFileInfo::exists(settings.backgroundImagePath);
+        const bool backgroundActive = BackgroundImage::isActive(settings.backgroundImagePath);
         QColor panel(skin.panel);
         QColor panelAlt(skin.panelAlt);
         QColor textBg(skin.panelAlt);
@@ -528,9 +531,14 @@ QFileDialog QPushButton:hover { background-color: %4; color: %5; }
 )css")
             .arg(skin.text, panel.name(QColor::HexArgb), panelAlt.name(QColor::HexArgb), skin.accent, skin.accentText, skin.border, textBg.name(QColor::HexArgb));
         dialog->setStyleSheet(qApp->styleSheet() + css);
-        dialog->setPalette(qApp->palette());
-        dialog->setAutoFillBackground(false);
-        dialog->setAttribute(Qt::WA_StyledBackground, false);
+        QPalette dialogPalette = qApp->palette();
+        dialogPalette.setColor(QPalette::Window, QColor(skin.base));
+        dialogPalette.setColor(QPalette::Base, QColor(skin.panelAlt));
+        dialogPalette.setColor(QPalette::Text, QColor(skin.text));
+        dialogPalette.setColor(QPalette::WindowText, QColor(skin.text));
+        dialog->setPalette(dialogPalette);
+        dialog->setAutoFillBackground(!backgroundActive);
+        dialog->setAttribute(Qt::WA_StyledBackground, !backgroundActive);
         dialog->setAttribute(Qt::WA_NoSystemBackground, false);
         dialog->setAttribute(Qt::WA_OpaquePaintEvent, false);
 
@@ -569,13 +577,11 @@ QFileDialog QPushButton:hover { background-color: %4; color: %5; }
             }
             else
             {
-                view->viewport()->setStyleSheet(QStringLiteral("background: transparent; color: %1;").arg(skin.text));
+                view->viewport()->setStyleSheet(QStringLiteral("background: %1; color: %2;").arg(baseColor.name(QColor::HexArgb), skin.text));
             }
         }
 
-        const QString path = settings.backgroundImagePath;
-
-        if (path.isEmpty() || !QFileInfo::exists(path))
+        if (!backgroundActive)
         {
             return;
         }
@@ -584,6 +590,27 @@ QFileDialog QPushButton:hover { background-color: %4; color: %5; }
         auto* filter = new DialogBackgroundFilter(dialog, settings);
         dialog->installEventFilter(filter);
         dialog->update();
+    }
+
+    void prepareFileDialog(QFileDialog* dialog, const AppSettings& settings)
+    {
+        if (!dialog)
+        {
+            return;
+        }
+
+        dialog->setLabelText(QFileDialog::LookIn, QStringLiteral("look in"));
+        dialog->setLabelText(QFileDialog::FileName, QStringLiteral("name"));
+        dialog->setLabelText(QFileDialog::FileType, QStringLiteral("files of type"));
+        dialog->setLabelText(QFileDialog::Accept, QStringLiteral("open"));
+        dialog->setLabelText(QFileDialog::Reject, QStringLiteral("cancel"));
+
+#if defined(Q_OS_WIN)
+        dialog->setOption(QFileDialog::DontUseNativeDialog, true);
+        applyDialogLook(dialog, settings);
+#else
+        dialog->setOption(QFileDialog::DontUseNativeDialog, false);
+#endif
     }
 
 
@@ -694,6 +721,18 @@ SettingsDialog::SettingsDialog(const AppSettings& settings, QWidget* parent) : Q
 
     QObject::connect(skin, &QComboBox::currentTextChanged, this, &SettingsDialog::skinPreviewRequested);
     QObject::connect(skin, &QComboBox::currentTextChanged, this, &SettingsDialog::loadSkinCreator);
+    const auto refreshListHeights = [this] {
+        QTimer::singleShot(0, this, [this] {
+            fitListHeight(folders, 170);
+
+            if (skinLocations)
+            {
+                fitListHeight(skinLocations, 120);
+            }
+        });
+    };
+    QObject::connect(skin, &QComboBox::currentTextChanged, this, [refreshListHeights] { refreshListHeights(); });
+    refreshListHeights();
     categories->setCurrentRow(0);
 }
 
@@ -759,10 +798,12 @@ QWidget* SettingsDialog::appearancePage()
     coverSize->setButtonSymbols(QAbstractSpinBox::NoButtons);
     coverSize->setRange(48, 320);
     coverSize->setValue(base.coverSize);
+    auto* previewCoverSizeButton = new QPushButton(QStringLiteral("preview"), page);
     albumCoverSize = new QSpinBox(page);
     albumCoverSize->setButtonSymbols(QAbstractSpinBox::NoButtons);
     albumCoverSize->setRange(16, 96);
     albumCoverSize->setValue(base.albumCoverSize);
+    auto* previewAlbumCoverSizeButton = new QPushButton(QStringLiteral("preview"), page);
     fillBackground = new QCheckBox(QStringLiteral("fill background image"), page);
     showCoverWindow = new QCheckBox(QStringLiteral("open cover in separate window on click"), page);
     showVisualizer = new QCheckBox(QStringLiteral("show visualizer"), page);
@@ -800,16 +841,32 @@ QWidget* SettingsDialog::appearancePage()
     backgroundLayout->addWidget(previewBackgroundButton);
     backgroundLayout->addWidget(backgroundButton);
 
+    auto* coverSizeRow = new QWidget(page);
+    auto* coverSizeLayout = new QHBoxLayout(coverSizeRow);
+    coverSizeLayout->setContentsMargins(0, 0, 0, 0);
+    coverSizeLayout->setSpacing(6);
+    coverSizeLayout->addWidget(coverSize, 1);
+    coverSizeLayout->addWidget(previewCoverSizeButton);
+
+    auto* albumCoverSizeRow = new QWidget(page);
+    auto* albumCoverSizeLayout = new QHBoxLayout(albumCoverSizeRow);
+    albumCoverSizeLayout->setContentsMargins(0, 0, 0, 0);
+    albumCoverSizeLayout->setSpacing(6);
+    albumCoverSizeLayout->addWidget(albumCoverSize, 1);
+    albumCoverSizeLayout->addWidget(previewAlbumCoverSizeButton);
+
     layout->addRow(QStringLiteral("skin"), skin);
     layout->addRow(QStringLiteral("background"), backgroundRow);
-    layout->addRow(QStringLiteral("cover size"), coverSize);
-    layout->addRow(QStringLiteral("album cover size"), albumCoverSize);
+    layout->addRow(QStringLiteral("cover size"), coverSizeRow);
+    layout->addRow(QStringLiteral("album cover size"), albumCoverSizeRow);
     layout->addRow(QString(), checkboxRow(showTrackHeader, QStringLiteral("show track header"), page));
     layout->addRow(QStringLiteral("now playing"), nowPlayingRow);
     layout->addRow(QString(), checkboxRow(showAlbumCovers, QStringLiteral("show album covers"), page));
     layout->addRow(QString(), checkboxRow(fillBackground, QStringLiteral("fill background image"), page));
     layout->addRow(QString(), checkboxRow(showCoverWindow, QStringLiteral("open cover in separate window on click"), page));
     QObject::connect(previewBackgroundButton, &QPushButton::clicked, this, [this] { Q_EMIT backgroundPreviewRequested(background->text().trimmed(), fillBackground->isChecked()); });
+    QObject::connect(previewCoverSizeButton, &QPushButton::clicked, this, [this] { Q_EMIT coverSizePreviewRequested(coverSize->value()); });
+    QObject::connect(previewAlbumCoverSizeButton, &QPushButton::clicked, this, [this] { Q_EMIT albumCoverSizePreviewRequested(albumCoverSize->value()); });
     QObject::connect(backgroundButton, &QPushButton::clicked, this, &SettingsDialog::chooseBackground);
     markFormSignifiers(layout);
     return page;
@@ -830,9 +887,18 @@ QWidget* SettingsDialog::playbackPage()
     outputDevice->view()->setObjectName(QStringLiteral("outputDevicePopup"));
     outputDevice->view()->viewport()->setObjectName(QStringLiteral("outputDevicePopupViewport"));
     outputDevice->view()->viewport()->setAutoFillBackground(false);
-    outputDevice->setEditable(true);
     outputDevice->addItem(QStringLiteral("default"));
-    outputDevice->setCurrentText(base.outputDeviceName.isEmpty() ? QStringLiteral("default") : base.outputDeviceName);
+    outputDevice->addItems(PlaybackEngine::outputDeviceNames());
+    const QString selectedDevice = base.outputDeviceName.isEmpty() ? QStringLiteral("default") : base.outputDeviceName;
+    int outputIndex = outputDevice->findText(selectedDevice, Qt::MatchFixedString);
+
+    if (outputIndex < 0 && !base.outputDeviceName.isEmpty())
+    {
+        outputDevice->addItem(base.outputDeviceName);
+        outputIndex = outputDevice->count() - 1;
+    }
+
+    outputDevice->setCurrentIndex(qMax(0, outputIndex));
     outputSampleRate = new QSpinBox(page);
     outputSampleRate->setButtonSymbols(QAbstractSpinBox::NoButtons);
     outputSampleRate->setRange(8000, 384000);
@@ -889,6 +955,23 @@ QWidget* SettingsDialog::integrationPage()
     integrationHint->setProperty("formSignifier", true);
     discordRichPresence = new QCheckBox(QStringLiteral("enable discord rich presence"), page);
     discordRichPresence->setChecked(base.discordRichPresence);
+    listenAlongInvite = new QLineEdit(page);
+    listenAlongInvite->setPlaceholderText(QStringLiteral("listen-along invite"));
+    listenAlongStatus = new QLabel(QStringLiteral("inactive"), page);
+    listenAlongStatus->setProperty("formSignifier", true);
+    auto* listenHost = new QPushButton(QStringLiteral("host"), page);
+    auto* listenStop = new QPushButton(QStringLiteral("stop"), page);
+    auto* listenJoin = new QPushButton(QStringLiteral("join"), page);
+    auto* listenLeave = new QPushButton(QStringLiteral("leave"), page);
+    auto* listenButtons = new QWidget(page);
+    auto* listenButtonsLayout = new QHBoxLayout(listenButtons);
+    listenButtonsLayout->setContentsMargins(0, 0, 0, 0);
+    listenButtonsLayout->setSpacing(6);
+    listenButtonsLayout->addWidget(listenHost);
+    listenButtonsLayout->addWidget(listenStop);
+    listenButtonsLayout->addWidget(listenJoin);
+    listenButtonsLayout->addWidget(listenLeave);
+    listenButtonsLayout->addStretch(1);
     auto* login = new QPushButton(QStringLiteral("log in"), page);
     auto* logout = new QPushButton(QStringLiteral("log out"), page);
     auto* row = new QWidget(page);
@@ -905,10 +988,31 @@ QWidget* SettingsDialog::integrationPage()
     layout->addRow(QStringLiteral("status"), lastfmStatus);
     layout->addRow(QString(), integrationHint);
     layout->addRow(QStringLiteral("discord"), checkboxRow(discordRichPresence, QStringLiteral("enable discord rich presence"), page));
+    layout->addRow(QStringLiteral("listen along"), listenAlongInvite);
+    layout->addRow(QString(), listenButtons);
+    layout->addRow(QStringLiteral("listen status"), listenAlongStatus);
     QObject::connect(login, &QPushButton::clicked, this, &SettingsDialog::lastfmLogin);
     QObject::connect(logout, &QPushButton::clicked, this, &SettingsDialog::lastfmLogout);
+    QObject::connect(listenHost, &QPushButton::clicked, this, &SettingsDialog::listenAlongHostRequested);
+    QObject::connect(listenStop, &QPushButton::clicked, this, &SettingsDialog::listenAlongStopHostRequested);
+    QObject::connect(listenJoin, &QPushButton::clicked, this, [this] { Q_EMIT listenAlongJoinRequested(listenAlongInvite->text().trimmed()); });
+    QObject::connect(listenLeave, &QPushButton::clicked, this, &SettingsDialog::listenAlongLeaveRequested);
     markFormSignifiers(layout);
     return page;
+}
+
+void SettingsDialog::setListenAlongState(const QString& status, const QString& invite)
+{
+    if (listenAlongStatus)
+    {
+        listenAlongStatus->setText(status);
+    }
+
+    if (listenAlongInvite && !invite.isEmpty())
+    {
+        listenAlongInvite->setText(invite);
+        listenAlongInvite->selectAll();
+    }
 }
 
 QWidget* SettingsDialog::skinCreatorPage()
@@ -1070,12 +1174,17 @@ QWidget* SettingsDialog::advancedPage()
     showPlaybackErrors = new QCheckBox(QStringLiteral("show playback errors"), page);
     includeIncompleteMetadata = new QCheckBox(QStringLiteral("include tracks with insufficient metadata"), page);
     absoluteCoverCache = new QCheckBox(QStringLiteral("cache absolute incomprehension covers"), page);
+    gpuAnimatedBackground = new QCheckBox(QStringLiteral("use gpu for animated backgrounds"), page);
     lyricsUseMl = new QCheckBox(QStringLiteral("use ml instead of heuristic"), page);
     visualizerRefresh = new QSpinBox(page);
     visualizerRefresh->setButtonSymbols(QAbstractSpinBox::NoButtons);
     visualizerSlope = new QDoubleSpinBox(page);
     visualizerSlope->setButtonSymbols(QAbstractSpinBox::NoButtons);
+    visualizerFactor = new QDoubleSpinBox(page);
+    visualizerFactor->setButtonSymbols(QAbstractSpinBox::NoButtons);
     visualizerWeighting = new QComboBox(page);
+    progressBarRefresh = new QSpinBox(page);
+    progressBarRefresh->setButtonSymbols(QAbstractSpinBox::NoButtons);
     drivePollInterval = new QSpinBox(page);
     drivePollInterval->setButtonSymbols(QAbstractSpinBox::NoButtons);
     rescanDebounce = new QSpinBox(page);
@@ -1087,8 +1196,15 @@ QWidget* SettingsDialog::advancedPage()
     visualizerSlope->setSingleStep(0.5);
     visualizerSlope->setDecimals(1);
     visualizerSlope->setSuffix(QStringLiteral(" db/oct"));
+    visualizerFactor->setRange(0.05, 16.0);
+    visualizerFactor->setSingleStep(0.05);
+    visualizerFactor->setDecimals(2);
+    visualizerFactor->setSuffix(QStringLiteral(" x"));
     visualizerWeighting->addItems({ QStringLiteral("none"), QStringLiteral("a"), QStringLiteral("bass") });
     visualizerWeighting->setCurrentText(base.visualizerWeighting);
+    progressBarRefresh->setRange(8, 1000);
+    progressBarRefresh->setSingleStep(1);
+    progressBarRefresh->setSuffix(QStringLiteral(" ms"));
     drivePollInterval->setRange(1, 30000);
     drivePollInterval->setSingleStep(250);
     drivePollInterval->setSuffix(QStringLiteral(" ms"));
@@ -1099,9 +1215,12 @@ QWidget* SettingsDialog::advancedPage()
     showPlaybackErrors->setChecked(base.showPlaybackErrors);
     includeIncompleteMetadata->setChecked(base.includeIncompleteMetadata);
     absoluteCoverCache->setChecked(base.absoluteCoverCache);
+    gpuAnimatedBackground->setChecked(base.gpuAnimatedBackground);
     lyricsUseMl->setChecked(base.lyricsUseMl);
     visualizerRefresh->setValue(base.visualizerRefreshMs);
     visualizerSlope->setValue(base.visualizerSlopeDbPerOctave);
+    visualizerFactor->setValue(base.visualizerFactor);
+    progressBarRefresh->setValue(base.progressBarRefreshMs);
     drivePollInterval->setValue(base.drivePollIntervalMs);
     rescanDebounce->setValue(base.rescanDebounceMs);
     skinLocations = new QListWidget(page);
@@ -1225,6 +1344,7 @@ QWidget* SettingsDialog::advancedPage()
     lyricSyncButtonsLayout->setContentsMargins(0, 0, 0, 0);
     lyricSyncButtonsLayout->setSpacing(4);
     lyricSyncButtonsLayout->addWidget(checkboxRow(lyricsUseMl, QStringLiteral("use ml instead of heuristic"), lyricSyncButtons));
+    layout->addRow(QStringLiteral("animated backgrounds"), checkboxRow(gpuAnimatedBackground, QStringLiteral("use gpu with automatic cpu fallback"), page));
     layout->addRow(QStringLiteral("lyric sync"), lyricSyncButtons);
     layout->addRow(QStringLiteral("drive watcher"), checkboxRow(watchMountedVolumes, QStringLiteral("watch mounted library drives"), page));
     layout->addRow(QStringLiteral("incomplete metadata"), checkboxRow(includeIncompleteMetadata, QStringLiteral("include tracks with insufficient metadata"), page));
@@ -1232,7 +1352,9 @@ QWidget* SettingsDialog::advancedPage()
     layout->addRow(QStringLiteral("absolute covers"), checkboxRow(absoluteCoverCache, QStringLiteral("cache absolute incomprehension covers"), page));
     layout->addRow(QStringLiteral("visualizer refresh"), visualizerRefresh);
     layout->addRow(QStringLiteral("visualizer slope"), visualizerSlope);
+    layout->addRow(QStringLiteral("visualizer factor"), visualizerFactor);
     layout->addRow(QStringLiteral("visualizer weighting"), visualizerWeighting);
+    layout->addRow(QStringLiteral("progress bar refresh"), progressBarRefresh);
     layout->addRow(QStringLiteral("drive poll interval"), drivePollInterval);
     layout->addRow(QStringLiteral("rescan debounce"), rescanDebounce);
     auto* settingsButtons = new QWidget(page);
@@ -1312,13 +1434,16 @@ AppSettings SettingsDialog::selectedSettings() const
     result.includeIncompleteMetadata = includeIncompleteMetadata->isChecked();
     result.absoluteCoverCache = absoluteCoverCache->isChecked();
     result.lyricsUseMl = lyricsUseMl ? lyricsUseMl->isChecked() : result.lyricsUseMl;
+    result.gpuAnimatedBackground = gpuAnimatedBackground ? gpuAnimatedBackground->isChecked() : result.gpuAnimatedBackground;
     result.lowEndSaveMode = lowEndSaveMode ? lowEndSaveMode->isChecked() : result.lowEndSaveMode;
     result.downloadLocation = downloadLocation ? downloadLocation->text().trimmed() : QString();
     result.checkForUpdates = checkForUpdates ? checkForUpdates->isChecked() : result.checkForUpdates;
     result.discordRichPresence = discordRichPresence ? discordRichPresence->isChecked() : result.discordRichPresence;
     result.visualizerRefreshMs = visualizerRefresh->value();
     result.visualizerSlopeDbPerOctave = visualizerSlope->value();
+    result.visualizerFactor = visualizerFactor->value();
     result.visualizerWeighting = visualizerWeighting->currentText();
+    result.progressBarRefreshMs = progressBarRefresh->value();
     result.extraSkinDirs.clear();
 
     if (skinLocations)
@@ -1364,8 +1489,14 @@ void SettingsDialog::addFolder()
     QFileDialog dialog(this, QStringLiteral("add music folder"));
     dialog.setFileMode(QFileDialog::Directory);
     dialog.setOption(QFileDialog::ShowDirsOnly, true);
-    dialog.setOption(QFileDialog::DontUseNativeDialog, true);
-    applyDialogLook(&dialog, selectedSettings());
+    const QString musicPath = QStandardPaths::writableLocation(QStandardPaths::MusicLocation);
+
+    if (QFileInfo(musicPath).isDir())
+    {
+        dialog.setDirectory(musicPath);
+    }
+
+    prepareFileDialog(&dialog, selectedSettings());
 
     if (dialog.exec() != QDialog::Accepted || dialog.selectedFiles().isEmpty())
     {
@@ -1402,8 +1533,7 @@ void SettingsDialog::chooseBackground()
     QFileDialog dialog(this, QStringLiteral("choose background image"));
     dialog.setNameFilter(QStringLiteral("images (*.png *.jpg *.jpeg *.bmp *.webp *.gif)"));
     dialog.setFileMode(QFileDialog::ExistingFile);
-    dialog.setOption(QFileDialog::DontUseNativeDialog, true);
-    applyDialogLook(&dialog, selectedSettings());
+    prepareFileDialog(&dialog, selectedSettings());
 
     if (dialog.exec() == QDialog::Accepted && !dialog.selectedFiles().isEmpty())
     {
@@ -1417,8 +1547,7 @@ void SettingsDialog::chooseDownloadLocation()
     QFileDialog dialog(this, QStringLiteral("download location"));
     dialog.setFileMode(QFileDialog::Directory);
     dialog.setOption(QFileDialog::ShowDirsOnly, true);
-    dialog.setOption(QFileDialog::DontUseNativeDialog, true);
-    applyDialogLook(&dialog, selectedSettings());
+    prepareFileDialog(&dialog, selectedSettings());
 
     if (dialog.exec() == QDialog::Accepted && !dialog.selectedFiles().isEmpty() && downloadLocation)
     {
@@ -1431,8 +1560,7 @@ void SettingsDialog::addSkinLocation()
     QFileDialog dialog(this, QStringLiteral("add skin location"));
     dialog.setFileMode(QFileDialog::Directory);
     dialog.setOption(QFileDialog::ShowDirsOnly, true);
-    dialog.setOption(QFileDialog::DontUseNativeDialog, true);
-    applyDialogLook(&dialog, selectedSettings());
+    prepareFileDialog(&dialog, selectedSettings());
 
     if (dialog.exec() == QDialog::Accepted && !dialog.selectedFiles().isEmpty() && skinLocations)
     {

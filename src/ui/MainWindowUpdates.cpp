@@ -17,12 +17,15 @@
 #include <QNetworkRequest>
 #include <QProcess>
 #include <QProgressBar>
+#include <QSaveFile>
 #include <QScrollArea>
 #include <QSettings>
 #include <QStandardPaths>
 #include <QTextStream>
 #include <QUrl>
 #include <QVersionNumber>
+
+#include <memory>
 
 namespace
 {
@@ -459,7 +462,27 @@ void MainWindow::installPendingUpdate()
     QFile::remove(zipPath);
     QNetworkRequest request{QUrl(pendingUpdateAssetUrl)};
     request.setRawHeader("User-Agent", "r-audio-player");
+    auto output = std::make_shared<QSaveFile>(zipPath);
+
+    if (!output->open(QIODevice::WriteOnly))
+    {
+        updateOverlayLabel->setText(QStringLiteral("could not save update zip"));
+        updateDownloadProgress->hide();
+        updateNoButton->setEnabled(true);
+        updateAskAgainButton->setEnabled(true);
+        return;
+    }
+
+    auto writeFailed = std::make_shared<bool>(false);
     QNetworkReply* reply = network.get(request);
+    QObject::connect(reply, &QIODevice::readyRead, this, [reply, output, writeFailed] {
+        const QByteArray chunk = reply->readAll();
+
+        if (!chunk.isEmpty() && output->write(chunk) != chunk.size())
+        {
+            *writeFailed = true;
+        }
+    });
     QObject::connect(reply, &QNetworkReply::downloadProgress, this, [this](qint64 received, qint64 total) {
         if (!updateDownloadProgress)
         {
@@ -475,14 +498,29 @@ void MainWindow::installPendingUpdate()
         updateDownloadProgress->setRange(0, 100);
         updateDownloadProgress->setValue(int((received * 100) / total));
     });
-    QObject::connect(reply, &QNetworkReply::finished, this, [this, reply, zipPath, updateDir] {
+    QObject::connect(reply, &QNetworkReply::finished, this, [this, reply, output, writeFailed, zipPath, updateDir] {
+        const QByteArray tail = reply->readAll();
+
+        if (!tail.isEmpty() && output->write(tail) != tail.size())
+        {
+            *writeFailed = true;
+        }
+
+        const bool downloaded = reply->error() == QNetworkReply::NoError && !*writeFailed && output->commit();
+
+        if (!downloaded)
+        {
+            output->cancelWriting();
+        }
+
         reply->deleteLater();
 
-        if (reply->error() != QNetworkReply::NoError)
+        if (!downloaded)
         {
             if (updateOverlayLabel)
             {
-                updateOverlayLabel->setText(QStringLiteral("update download failed: %1").arg(reply->errorString()));
+                const QString reason = reply->error() == QNetworkReply::NoError ? QStringLiteral("could not save update zip") : reply->errorString();
+                updateOverlayLabel->setText(QStringLiteral("update download failed: %1").arg(reason));
             }
 
             if (updateDownloadProgress)
@@ -503,35 +541,6 @@ void MainWindow::installPendingUpdate()
             return;
         }
 
-        QFile file(zipPath);
-
-        if (!file.open(QIODevice::WriteOnly))
-        {
-            if (updateOverlayLabel)
-            {
-                updateOverlayLabel->setText(QStringLiteral("could not save update zip"));
-            }
-
-            if (updateDownloadProgress)
-            {
-                updateDownloadProgress->hide();
-            }
-
-            if (updateNoButton)
-            {
-                updateNoButton->setEnabled(true);
-            }
-
-            if (updateAskAgainButton)
-            {
-                updateAskAgainButton->setEnabled(true);
-            }
-
-            return;
-        }
-
-        file.write(reply->readAll());
-        file.close();
         const QString targetDir = QCoreApplication::applicationDirPath();
         const QString exePath = QCoreApplication::applicationFilePath();
         const QString extractDir = QDir(updateDir).filePath(QStringLiteral("extracted"));

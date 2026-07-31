@@ -681,6 +681,42 @@ PlaybackEngine::~PlaybackEngine()
     }
 }
 
+QStringList PlaybackEngine::outputDeviceNames()
+{
+    ma_context context{};
+    QStringList names;
+
+    if (ma_context_init(nullptr, 0, nullptr, &context) != MA_SUCCESS)
+    {
+        return names;
+    }
+
+    ma_device_info* playbackInfos = nullptr;
+    ma_uint32 playbackCount = 0;
+    ma_device_info* captureInfos = nullptr;
+    ma_uint32 captureCount = 0;
+
+    if (ma_context_get_devices(&context, &playbackInfos, &playbackCount, &captureInfos, &captureCount) == MA_SUCCESS)
+    {
+        QSet<QString> seen;
+
+        for (ma_uint32 i = 0; i < playbackCount; ++i)
+        {
+            const QString name = QString::fromUtf8(playbackInfos[i].name).trimmed();
+            const QString key = name.toCaseFolded();
+
+            if (!name.isEmpty() && !seen.contains(key))
+            {
+                seen.insert(key);
+                names << name;
+            }
+        }
+    }
+
+    ma_context_uninit(&context);
+    return names;
+}
+
 bool PlaybackEngine::init()
 {
     if (impl->deviceReady)
@@ -1594,6 +1630,13 @@ void PlaybackEngine::setOutputConfig(const QString& deviceName, int sampleRate, 
         impl->deviceRunning = false;
         init();
     }
+}
+
+void PlaybackEngine::setPositionRefreshMs(int value)
+{
+    const int interval = qBound(8, value, 1000);
+    impl->positionTimer.setInterval(interval);
+    impl->positionTimer.setTimerType(interval <= 50 ? Qt::PreciseTimer : Qt::CoarseTimer);
 }
 
 void PlaybackEngine::invalidatePreload()

@@ -26,7 +26,7 @@ struct Skin
     int backgroundPanelOpacity = 128;
     int backgroundControlOpacity = 128;
     int backgroundBlurRadius = 0;
-    int albumCoverSize = 29;
+    int albumCoverSize = 30;
 };
 
 class SkinManager

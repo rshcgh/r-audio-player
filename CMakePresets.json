@@ -15,6 +15,22 @@
       }
     },
     {
+      "name": "windows-ninja-vcpkg",
+      "displayName": "Windows Ninja vcpkg",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/windows-ninja-vcpkg",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_RUNTIME_OUTPUT_DIRECTORY": "${sourceDir}/build/windows-ninja-vcpkg/Release",
+        "CMAKE_LIBRARY_OUTPUT_DIRECTORY": "${sourceDir}/build/windows-ninja-vcpkg/Release",
+        "CMAKE_TOOLCHAIN_FILE": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
+        "VCPKG_TARGET_TRIPLET": "x64-windows",
+        "VCPKG_INSTALLED_DIR": "${sourceDir}/vcpkg_installed",
+        "CMAKE_PREFIX_PATH": "$env{QT_ROOT}",
+        "VCPKG_MANIFEST_INSTALL": "OFF"
+      }
+    },
+    {
       "name": "linux-ninja-vcpkg",
       "displayName": "Linux Ninja vcpkg",
       "generator": "Ninja",
@@ -65,6 +81,10 @@
       "name": "windows-vs-vcpkg",
       "configurePreset": "windows-vs-vcpkg",
       "configuration": "Release"
+    },
+    {
+      "name": "windows-ninja-vcpkg",
+      "configurePreset": "windows-ninja-vcpkg"
     },
     {
       "name": "linux-ninja-vcpkg",

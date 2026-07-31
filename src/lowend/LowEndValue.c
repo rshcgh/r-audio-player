@@ -1,6 +1,7 @@
 #include "lowend/LowEndValue.h"
 
 #include <ctype.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -80,7 +81,7 @@ int lowend_parse_double_range(const char* text, double min_value, double max_val
 
     parsed = strtod(text, &end);
 
-    if (!end || *end != 0 || parsed < min_value || parsed > max_value)
+    if (!end || *end != 0 || !isfinite(parsed) || parsed < min_value || parsed > max_value)
     {
         return 0;
     }

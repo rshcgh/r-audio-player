@@ -1,7 +1,9 @@
 param(
     [string]$Configuration = "Release",
+    [string]$BuildRoot,
     [switch]$KeepDebugFiles,
     [switch]$NoLyricsyncMl,
+    [switch]$IncludeTests,
     [Parameter(ValueFromRemainingArguments = $true)]
     [string[]]$RemainingArgs
 )
@@ -22,6 +24,8 @@ function Normalize-PackageArguments {
         $Lower = $Arg.ToLowerInvariant()
         if ($Lower -eq "-nolyricsyncml" -or $Lower -eq "/nolyricsyncml") {
             $script:NoLyricsyncMl = $true
+        } elseif ($Lower -eq "-includetests" -or $Lower -eq "/includetests") {
+            $script:IncludeTests = $true
         } elseif ($Lower -eq "-keepdebugfiles" -or $Lower -eq "/keepdebugfiles") {
             $script:KeepDebugFiles = $true
         } elseif ($Lower.StartsWith("-configuration=")) {
@@ -52,7 +56,11 @@ function Resolve-Python {
 }
 
 $RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
-$BuildRoot = Join-Path $RepoRoot "build\windows-vs-vcpkg"
+if (-not $BuildRoot) {
+    $BuildRoot = Join-Path $RepoRoot "build\windows-vs-vcpkg"
+} else {
+    $BuildRoot = (Resolve-Path $BuildRoot).Path
+}
 $BuildOutput = Join-Path $BuildRoot $Configuration
 $Exe = Join-Path $BuildOutput "r audio player.exe"
 if (-not (Test-Path $Exe)) {
@@ -80,6 +88,34 @@ if (Test-Path $PortableDir) {
 }
 New-Item $PortableDir -ItemType Directory | Out-Null
 Copy-Item (Join-Path $BuildOutput "*") $PortableDir -Recurse -Force
+$PackagedTestExe = Join-Path $PortableDir "r_audio_player_tests.exe"
+$PackagedQtTest = Join-Path $PortableDir "Qt6Test.dll"
+if ($IncludeTests) {
+    if (-not (Test-Path $PackagedTestExe)) {
+        throw "r_audio_player_tests.exe wasn't found in $BuildOutput; configure with BUILD_TESTING=ON and rebuild"
+    }
+    $QtTestCandidates = New-Object System.Collections.Generic.List[string]
+    $QtTestCandidates.Add((Join-Path $BuildOutput "Qt6Test.dll"))
+    if ($env:QT_ROOT) {
+        $QtTestCandidates.Add((Join-Path $env:QT_ROOT "bin\Qt6Test.dll"))
+    }
+    $CMakeCache = Join-Path $BuildRoot "CMakeCache.txt"
+    if (Test-Path $CMakeCache) {
+        $QtDirLine = Get-Content $CMakeCache | Where-Object { $_ -match '^Qt6_DIR:PATH=' } | Select-Object -First 1
+        if ($QtDirLine) {
+            $QtDir = $QtDirLine.Substring($QtDirLine.IndexOf("=") + 1)
+            $QtTestCandidates.Add([System.IO.Path]::GetFullPath((Join-Path $QtDir "..\..\..\bin\Qt6Test.dll")))
+        }
+    }
+    $QtTestSource = $QtTestCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if (-not $QtTestSource) {
+        throw "Qt6Test.dll wasn't found; set QT_ROOT to the Qt installation used for the build"
+    }
+    Copy-Item $QtTestSource $PackagedQtTest -Force
+} else {
+    Remove-Item $PackagedTestExe -Force -ErrorAction SilentlyContinue
+    Remove-Item $PackagedQtTest -Force -ErrorAction SilentlyContinue
+}
 $CdRipperDll = Join-Path $PortableDir "r_cd_ripper.dll"
 if (-not (Test-Path $CdRipperDll)) {
     $CdCandidates = @(

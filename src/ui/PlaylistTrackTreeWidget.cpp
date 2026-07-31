@@ -1,10 +1,12 @@
 #include "ui/PlaylistTrackTreeWidget.h"
+#include "ui/ExactRowScroll.h"
 
 #include <QDrag>
 #include <QMimeData>
 #include <QPainter>
 #include <QPaintEvent>
 #include <QTreeWidgetItem>
+#include <QWheelEvent>
 
 namespace
 {
@@ -52,7 +54,7 @@ void PlaylistTrackTreeWidget::paintEvent(QPaintEvent* event)
         QColor color = palette().color(QPalette::WindowText);
         color.setAlpha(150);
         painter.setPen(color);
-        painter.drawText(viewport()->rect().adjusted(12, 12, -12, -12), Qt::AlignCenter | Qt::TextWordWrap, hintText);
+        painter.drawText(viewport()->rect().adjusted(12, 0, -12, 0), Qt::AlignCenter | Qt::TextWordWrap, hintText);
     }
 }
 
@@ -103,4 +105,12 @@ void PlaylistTrackTreeWidget::startDrag(Qt::DropActions supportedActions)
     auto* drag = new QDrag(this);
     drag->setMimeData(mime);
     drag->exec(Qt::MoveAction | Qt::CopyAction, Qt::MoveAction);
+}
+
+void PlaylistTrackTreeWidget::wheelEvent(QWheelEvent* event)
+{
+    if (!ExactRowScroll::handle(this, event))
+    {
+        QTreeWidget::wheelEvent(event);
+    }
 }

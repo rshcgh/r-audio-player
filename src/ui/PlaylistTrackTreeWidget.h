@@ -13,6 +13,7 @@ public:
 protected:
     void paintEvent(QPaintEvent* event) override;
     void startDrag(Qt::DropActions supportedActions) override;
+    void wheelEvent(QWheelEvent* event) override;
 
 private:
     QString hintText;

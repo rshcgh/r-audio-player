@@ -40,6 +40,7 @@ class QResizeEvent;
 class QDropEvent;
 class QScrollArea;
 class DiscordRichPresence;
+class ListenAlongService;
 
 class MainWindow : public QMainWindow
 {
@@ -56,6 +57,7 @@ private:
     LibraryScanner library;
     PlaybackEngine player;
     DiscordRichPresence* discordPresence = nullptr;
+    ListenAlongService* listenAlong = nullptr;
     QNetworkAccessManager network;
     QLineEdit* search = nullptr;
     QWidget* albumHost = nullptr;
@@ -139,6 +141,8 @@ private:
     QString pendingUpdateMlAssetName;
     QString pendingUpdateNotes;
     QTimer fetchingOverlayTimer;
+    QTimer searchDebounceTimer;
+    QTimer absoluteDownloadRefreshTimer;
     int fetchingOverlayDots = 0;
     QTimer lyricsStatusTimer;
     int lyricsStatusDots = 0;
@@ -153,12 +157,20 @@ private:
     int lyricsBuildProgressMax = 0;
     QVector<int> selectedAlbumOrder;
     QVector<int> selectedTrackOrder;
+    enum class SelectionSource
+    {
+        None,
+        Albums,
+        Tracks
+    };
+    SelectionSource recentSelectionSource = SelectionSource::None;
     int absoluteFetchGeneration = 0;
     int cdFetchGeneration = 0;
     LyricsSyncResult currentLyrics;
     int lyricsTrackId = -1;
     int activeLyricIndex = -1;
     std::shared_ptr<std::atomic_bool> lyricsSyncCancel;
+    std::shared_ptr<std::atomic_int> lyricsSyncProgress;
     std::shared_ptr<std::atomic_bool> lyricsBuildCancel;
     QVector<int> pendingLyricsBuildTrackIds;
     QSet<QString> declinedLyricsBuildTrackKeys;
@@ -200,8 +212,9 @@ private:
     void lastfmPost(const QMap<QString, QString>& params);
     void updateResponsiveLayout();
     void refreshNowPlayingBalance();
-    void refreshAbsoluteAlbumDownloadButtons();
+    void refreshAbsoluteAlbumDownloadButtons(bool recheckDownloadState = false);
     void refreshAbsoluteTrackDownloadButtons();
+    void scheduleAbsoluteDownloadRefresh();
     void refreshVisibleAlbumIcons();
     void refreshTrackHeader();
     void refreshPlayPauseButton();

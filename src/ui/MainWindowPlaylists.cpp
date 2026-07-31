@@ -194,14 +194,8 @@ QVector<Track> MainWindow::selectedPlaylistSourceTracks() const
     QVector<Track> result;
     QSet<int> seen;
 
-    for (int albumIndex : orderedSelectedAlbumIndexes())
-    {
-        if (albumIndex < 0 || albumIndex >= library.albums().size())
-        {
-            continue;
-        }
-
-        for (int id : library.searchTracksInAlbum(albumIndex, QString()))
+    const auto appendTracks = [this, &result, &seen] {
+        for (int id : orderedSelectedTrackIds())
         {
             const Track* track = library.trackById(id);
 
@@ -211,19 +205,50 @@ QVector<Track> MainWindow::selectedPlaylistSourceTracks() const
                 seen.insert(id);
             }
         }
-    }
+    };
 
-    for (int id : orderedSelectedTrackIds())
-    {
-        const Track* track = library.trackById(id);
-
-        if (track && !seen.contains(id))
+    const auto appendAlbums = [this, &result, &seen] {
+        for (int albumIndex : orderedSelectedAlbumIndexes())
         {
-            result << *track;
-            seen.insert(id);
+            if (albumIndex < 0 || albumIndex >= library.albums().size())
+            {
+                continue;
+            }
+
+            for (int id : library.searchTracksInAlbum(albumIndex, QString()))
+            {
+                const Track* track = library.trackById(id);
+
+                if (track && !seen.contains(id))
+                {
+                    result << *track;
+                    seen.insert(id);
+                }
+            }
+        }
+    };
+
+    if (recentSelectionSource == SelectionSource::Tracks)
+    {
+        appendTracks();
+
+        if (!result.isEmpty())
+        {
+            return result;
+        }
+    }
+    else if (recentSelectionSource == SelectionSource::Albums)
+    {
+        appendAlbums();
+
+        if (!result.isEmpty())
+        {
+            return result;
         }
     }
 
+    appendTracks();
+    appendAlbums();
     return result;
 }
 

@@ -64,5 +64,5 @@ if [ -n "$MISSING" ]; then
     echo "missing vcpkg dependencies:$MISSING; run ./scripts/build-linux.sh --install-deps once, already-installed packages are reused from vcpkg_installed & the binary cache" >&2
     exit 1
 fi
-cmake --preset linux-ninja-vcpkg -DVCPKG_MANIFEST_INSTALL=OFF -DCMAKE_DISABLE_FIND_PACKAGE_WrapVulkanHeaders=ON -Wno-dev -Wno-unused-cli
+cmake --preset linux-ninja-vcpkg -DVCPKG_MANIFEST_INSTALL=OFF -DCMAKE_DISABLE_FIND_PACKAGE_WrapVulkanHeaders=ON -Wno-author -Wno-unused-cli
 cmake --build --preset linux-ninja-vcpkg

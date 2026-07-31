@@ -1,9 +1,12 @@
+[CmdletBinding(PositionalBinding = $false)]
 param(
     [switch]$InstallDeps,
     [switch]$NoAutoDeps,
     [switch]$BootstrapVcpkg,
     [switch]$Package,
     [switch]$NoLyricsyncMl,
+    [switch]$IncludeTests,
+    [Parameter(Position = 0)]
     [string]$QtRoot
 )
 $ErrorActionPreference = "Stop"
@@ -74,9 +77,50 @@ function Get-MissingVcpkgDependencies {
     return @($Missing)
 }
 
+function Initialize-MsvcEnvironment {
+    if (Get-Command cl.exe -ErrorAction SilentlyContinue) {
+        return
+    }
+    $VsWhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+    if (-not (Test-Path $VsWhere)) {
+        throw "visual studio locator wasn't found"
+    }
+    $VsInstall = & $VsWhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+    if (-not $VsInstall) {
+        throw "a visual studio installation with the c++ toolchain wasn't found"
+    }
+    $DevCommand = Join-Path $VsInstall "Common7\Tools\VsDevCmd.bat"
+    if (-not (Test-Path $DevCommand)) {
+        throw "visual studio developer command wasn't found at $DevCommand"
+    }
+    $CommandLine = 'call "' + $DevCommand + '" -arch=x64 -host_arch=x64 >nul && set'
+    $EnvironmentLines = & $env:ComSpec /d /s /c $CommandLine
+    if ($LASTEXITCODE -ne 0) {
+        throw "visual studio developer environment initialization failed with exit code $LASTEXITCODE"
+    }
+    $EnvironmentMap = @{}
+    foreach ($Line in $EnvironmentLines) {
+        $Separator = $Line.IndexOf("=")
+        if ($Separator -le 0) {
+            continue
+        }
+        $Name = $Line.Substring(0, $Separator)
+        $Value = $Line.Substring($Separator + 1)
+        if (-not $EnvironmentMap.ContainsKey($Name)) {
+            $EnvironmentMap[$Name] = $Value
+        }
+    }
+    foreach ($Entry in $EnvironmentMap.GetEnumerator()) {
+        [Environment]::SetEnvironmentVariable($Entry.Key, $Entry.Value, [EnvironmentVariableTarget]::Process)
+    }
+    if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
+        throw "visual studio developer environment did not expose cl.exe"
+    }
+}
+
 function Clear-UnneededRuntimeFiles {
-    param([string]$Root)
-    $ReleaseDir = Join-Path $Root "build\windows-vs-vcpkg\Release"
+    param([string]$Root, [string]$Preset = "windows-vs-vcpkg")
+    $ReleaseDir = Join-Path $Root "build\$Preset\Release"
     if (-not (Test-Path $ReleaseDir)) {
         return
     }
@@ -137,25 +181,39 @@ try {
     if ($MissingDeps.Count -gt 0) {
         throw "missing vcpkg dependencies: $($MissingDeps -join ', '); run .\scripts\build-windows.ps1 -installdeps once, already-installed packages are reused from vcpkg_installed & the binary cache"
     }
-    Clear-UnneededRuntimeFiles $RepoRoot
+    $WindowsPreset = "windows-ninja-vcpkg"
+    Initialize-MsvcEnvironment
+    Clear-UnneededRuntimeFiles $RepoRoot $WindowsPreset
     $CMakeArgs = @(
-        "--preset", "windows-vs-vcpkg",
+        "--preset", $WindowsPreset,
         "-DVCPKG_MANIFEST_INSTALL=OFF",
         "-DCMAKE_DISABLE_FIND_PACKAGE_WrapVulkanHeaders=ON",
-        "-Wno-dev",
+        "-Wno-author",
         "-Wno-unused-cli"
     )
     if ($NoLyricsyncMl) {
         $CMakeArgs += "-DR_AUDIO_PLAYER_BUNDLE_LYRICSYNC_ML=OFF"
         $CMakeArgs += "-DR_AUDIO_PLAYER_SETUP_LYRICSYNC_ML_AFTER_BUILD=OFF"
     }
+    if ($IncludeTests) {
+        $CMakeArgs += "-DBUILD_TESTING=ON"
+    }
     cmake @CMakeArgs
-    cmake --build --preset windows-vs-vcpkg
-    Clear-UnneededRuntimeFiles $RepoRoot
+    if ($LASTEXITCODE -ne 0) {
+        throw "cmake configuration failed with exit code $LASTEXITCODE"
+    }
+    cmake --build --preset $WindowsPreset
+    if ($LASTEXITCODE -ne 0) {
+        throw "windows build failed with exit code $LASTEXITCODE"
+    }
+    Clear-UnneededRuntimeFiles $RepoRoot $WindowsPreset
     if ($Package) {
-        $PackageArgs = @{}
+        $PackageArgs = @{ BuildRoot = (Join-Path $RepoRoot "build\$WindowsPreset") }
         if ($NoLyricsyncMl) {
             $PackageArgs["NoLyricsyncMl"] = $true
+        }
+        if ($IncludeTests) {
+            $PackageArgs["IncludeTests"] = $true
         }
         & (Join-Path $RepoRoot "scripts\package-windows.ps1") @PackageArgs
     }

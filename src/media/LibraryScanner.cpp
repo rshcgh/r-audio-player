@@ -16,6 +16,7 @@
 #include <QSet>
 #include <QUrl>
 #include <tuple>
+#include <utility>
 
 #include <taglib/audioproperties.h>
 #include <taglib/fileref.h>
@@ -138,12 +139,6 @@ namespace
 
         return QStringLiteral("local") + QChar(0x1f) + track.albumArtist.toCaseFolded() + QChar(0x1f) + track.album.toCaseFolded();
     }
-
-    bool containsFolded(const QString& value, const QString& query)
-    {
-        return value.toCaseFolded().contains(query.toCaseFolded());
-    }
-
 
     QString scanCacheKey(const QString& path)
     {
@@ -289,40 +284,7 @@ void LibraryScanner::setRemoteTracks(const QVector<Track>& tracks)
         return std::tie(a.releaseOrder, a.album, a.trackNo, a.title, a.path) < std::tie(b.releaseOrder, b.album, b.trackNo, b.title, b.path);
     });
 
-    QVector<Track> locals;
-    locals.reserve(allTracks.size());
-
-    for (Track track : allTracks)
-    {
-        if (!track.remoteSite && !track.cdTrack)
-        {
-            track.id = locals.size();
-            locals << track;
-        }
-    }
-
-    allTracks = locals;
-
-    for (int i = 0; i < remoteTracks.size(); ++i)
-    {
-        Track track = remoteTracks[i];
-        track.id = allTracks.size();
-        track.remoteSite = true;
-        track.cdTrack = false;
-        allTracks << track;
-    }
-
-    for (int i = 0; i < cdTracks.size(); ++i)
-    {
-        Track track = cdTracks[i];
-        track.id = allTracks.size();
-        track.remoteSite = false;
-        track.cdTrack = true;
-        allTracks << track;
-    }
-
-    rebuildAlbums();
-    Q_EMIT scanFinished();
+    rebuildCombinedTracks();
 }
 
 void LibraryScanner::setCdTracks(const QVector<Track>& tracks)
@@ -340,6 +302,18 @@ void LibraryScanner::setCdTracks(const QVector<Track>& tracks)
         return std::tie(a.album, a.discNo, a.trackNo, a.title, a.path) < std::tie(b.album, b.discNo, b.trackNo, b.title, b.path);
     });
 
+    rebuildCombinedTracks();
+}
+
+void LibraryScanner::clearTransientTracks()
+{
+    remoteTracks.clear();
+    cdTracks.clear();
+    rebuildCombinedTracks();
+}
+
+void LibraryScanner::rebuildCombinedTracks()
+{
     QVector<Track> locals;
     locals.reserve(allTracks.size());
 
@@ -348,28 +322,24 @@ void LibraryScanner::setCdTracks(const QVector<Track>& tracks)
         if (!track.remoteSite && !track.cdTrack)
         {
             track.id = locals.size();
-            locals << track;
+            locals << std::move(track);
         }
     }
 
-    allTracks = locals;
+    allTracks = std::move(locals);
+    allTracks.reserve(allTracks.size() + remoteTracks.size() + cdTracks.size());
 
-    for (Track track : remoteTracks)
-    {
-        track.id = allTracks.size();
-        track.remoteSite = true;
-        track.cdTrack = false;
-        allTracks << track;
-    }
-
-    for (Track track : cdTracks)
-    {
-        track.id = allTracks.size();
-        track.remoteSite = false;
-        track.cdTrack = true;
-        allTracks << track;
-    }
-
+    auto appendTracks = [this](const QVector<Track>& source, bool remote) {
+        for (Track track : source)
+        {
+            track.id = allTracks.size();
+            track.remoteSite = remote;
+            track.cdTrack = !remote;
+            allTracks << std::move(track);
+        }
+    };
+    appendTracks(remoteTracks, true);
+    appendTracks(cdTracks, false);
     rebuildAlbums();
     Q_EMIT scanFinished();
 }
@@ -585,7 +555,7 @@ void LibraryScanner::scan(const QStringList& roots)
 
     for (const QString& root : roots)
     {
-        QDirIterator it(root, QDir::Files | QDir::NoSymLinks, QDirIterator::Subdirectories);
+        QDirIterator it(QDir::cleanPath(QFileInfo(root).absoluteFilePath()), QDir::Files, QDirIterator::Subdirectories);
 
         while (it.hasNext())
         {
@@ -735,47 +705,85 @@ void LibraryScanner::rebuildAlbums()
         const QString right = b.displayArtist().toCaseFolded() + QChar(0x1f) + b.title.toCaseFolded();
         return left < right;
     });
+
+    rebuildSearchIndexes();
+}
+
+void LibraryScanner::rebuildSearchIndexes()
+{
+    basicTrackSearch.clear();
+    extendedTrackSearch.clear();
+    basicAlbumSearch.clear();
+    basicTrackSearch.resize(allTracks.size());
+    extendedTrackSearch.resize(allTracks.size());
+    basicAlbumSearch.reserve(allAlbums.size());
+
+    for (const Track& track : allTracks)
+    {
+        if (track.id < 0 || track.id >= allTracks.size())
+        {
+            continue;
+        }
+
+        basicTrackSearch[track.id] = (track.title + QChar(0x1f)
+            + track.displayArtist() + QChar(0x1f)
+            + track.album).toCaseFolded();
+
+        QString extended = track.albumArtist + QChar(0x1f)
+            + track.releaseDate + QChar(0x1f)
+            + track.path + QChar(0x1f)
+            + track.unsyncedLyrics;
+
+        for (const QString& metadata : track.metadata)
+        {
+            extended += QChar(0x1f);
+            extended += metadata;
+        }
+
+        extendedTrackSearch[track.id] = extended.toCaseFolded();
+    }
+
+    for (const Album& album : allAlbums)
+    {
+        QString searchable = album.title + QChar(0x1f) + album.displayArtist();
+
+        for (int id : album.trackIds)
+        {
+            if (id >= 0 && id < basicTrackSearch.size())
+            {
+                searchable += QChar(0x1f);
+                searchable += basicTrackSearch[id];
+            }
+        }
+
+        basicAlbumSearch << searchable.toCaseFolded();
+    }
 }
 
 QVector<int> LibraryScanner::searchAlbums(const QString& query, bool extended) const
 {
     QVector<int> result;
-    const QString q = query.simplified();
+    result.reserve(allAlbums.size());
+    const QString q = query.simplified().toCaseFolded();
 
     for (int i = 0; i < allAlbums.size(); ++i)
     {
         const Album& album = allAlbums[i];
 
-        if (q.isEmpty() || containsFolded(album.title, q) || containsFolded(album.displayArtist(), q))
+        if (q.isEmpty() || (i < basicAlbumSearch.size() && basicAlbumSearch[i].contains(q)))
         {
             result.push_back(i);
             continue;
         }
 
+        if (!extended)
+        {
+            continue;
+        }
+
         for (int id : album.trackIds)
         {
-            const Track& track = allTracks[id];
-
-            bool match = containsFolded(track.title, q) || containsFolded(track.displayArtist(), q);
-
-            if (!match && extended)
-            {
-                match = containsFolded(track.album, q) || containsFolded(track.albumArtist, q) || containsFolded(track.releaseDate, q) || containsFolded(track.path, q) || containsFolded(track.unsyncedLyrics, q);
-
-                if (!match)
-                {
-                    for (const QString& meta : track.metadata)
-                    {
-                        if (containsFolded(meta, q))
-                        {
-                            match = true;
-                            break;
-                        }
-                    }
-                }
-            }
-
-            if (match)
+            if (id >= 0 && id < extendedTrackSearch.size() && extendedTrackSearch[id].contains(q))
             {
                 result.push_back(i);
                 break;
@@ -795,31 +803,15 @@ QVector<int> LibraryScanner::searchTracksInAlbum(int albumIndex, const QString& 
         return result;
     }
 
-    const QString q = query.simplified();
+    const QString q = query.simplified().toCaseFolded();
     const Album& album = allAlbums[albumIndex];
+    result.reserve(album.trackIds.size());
 
     for (int id : album.trackIds)
     {
-        const Track& track = allTracks[id];
-
-        bool match = q.isEmpty() || containsFolded(track.title, q) || containsFolded(track.displayArtist(), q) || containsFolded(track.album, q);
-
-        if (!match && extended)
-        {
-            match = containsFolded(track.albumArtist, q) || containsFolded(track.releaseDate, q) || containsFolded(track.path, q) || containsFolded(track.unsyncedLyrics, q);
-
-            if (!match)
-            {
-                for (const QString& meta : track.metadata)
-                {
-                    if (containsFolded(meta, q))
-                    {
-                        match = true;
-                        break;
-                    }
-                }
-            }
-        }
+        const bool basicMatch = id >= 0 && id < basicTrackSearch.size() && basicTrackSearch[id].contains(q);
+        const bool extendedMatch = extended && id >= 0 && id < extendedTrackSearch.size() && extendedTrackSearch[id].contains(q);
+        const bool match = q.isEmpty() || basicMatch || extendedMatch;
 
         if (match)
         {

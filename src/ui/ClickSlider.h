@@ -19,9 +19,11 @@ protected:
             initStyleOption(&option);
             const QRect handle = style()->subControlRect(QStyle::CC_Slider, &option, QStyle::SC_SliderHandle, this);
 
-            if (!handle.contains(event->pos()))
+            const QPoint point = event->position().toPoint();
+
+            if (!handle.contains(point))
             {
-                const int position = orientation() == Qt::Horizontal ? event->pos().x() : height() - event->pos().y();
+                const int position = orientation() == Qt::Horizontal ? point.x() : height() - point.y();
                 const int span = orientation() == Qt::Horizontal ? width() : height();
                 const int value = QStyle::sliderValueFromPosition(minimum(), maximum(), position, span);
                 setSliderDown(true);

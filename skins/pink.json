@@ -10,7 +10,7 @@
     "backgroundControlOpacity": 128,
     "backgroundBlurRadius": 2,
     "fontFamily": "Segoe UI",
-    "albumCoverSize": 29,
+    "albumCoverSize": 30,
     "base": "#211018",
     "panel": "#321724",
     "panelAlt": "#4b2035",

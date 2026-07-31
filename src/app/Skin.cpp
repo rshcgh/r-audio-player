@@ -272,10 +272,10 @@ QString SkinManager::styleSheet(const Skin& s, bool backgroundActive)
     const QString fontRule = s.fontFamily.trimmed().isEmpty() ? QString() : QStringLiteral("font-family: \"%1\";").arg(s.fontFamily.trimmed());
     const QString labelRule = QStringLiteral("background: transparent; border: 0px; padding: 0px;");
     const QString readableRule = backgroundActive
-        ? QStringLiteral("background: %1; border: 0px; border-radius: %2px; padding: %3px;").arg(control).arg(s.radius).arg(qMax(2, s.spacing))
+        ? QStringLiteral("background: %1; border: 0px; border-radius: %2px; padding: %3px;").arg(panel).arg(s.radius).arg(qMax(2, s.spacing))
         : QStringLiteral("background: transparent; border: 0px; padding: 0px;");
     const QString formSignifierRule = backgroundActive
-        ? QStringLiteral("background: %1; border: 0px; border-radius: %2px; padding: %3px;").arg(control).arg(s.radius).arg(qMax(2, s.spacing))
+        ? QStringLiteral("background: %1; border: 0px; border-radius: %2px; padding: %3px;").arg(panel).arg(s.radius).arg(qMax(2, s.spacing))
         : QStringLiteral("background: transparent; border: 0px; padding: 0px;");
     const QString sliderRule = QStringLiteral("background: transparent; border: 0px; padding: 0px;");
     QString css = QStringLiteral(R"(
@@ -354,11 +354,14 @@ QLabel[readable="true"], QCheckBox[readable="true"] {
     @readableRule@
 }
 QPlainTextEdit[readable="true"], QTextEdit[readable="true"] {
-    background: @control@;
+    background: @panel@;
     color: @text@;
     border: 1px solid @border@;
     border-radius: @radius@px;
     padding: @wideSpacing@px;
+}
+QPlainTextEdit[readable="true"] QWidget, QTextEdit[readable="true"] QWidget {
+    background: transparent;
 }
 QLabel[formSignifier="true"], QLabel[dspText="true"] {
     @formSignifierRule@
@@ -412,6 +415,15 @@ QScrollArea, QAbstractScrollArea, QScrollArea#settingsPageScroll {
     background: transparent;
     border: 0px;
 }
+QScrollArea#infoScroll, QScrollArea#lyricsScroll {
+    background: @panel@;
+    border: 1px solid @border@;
+    border-radius: @radius@px;
+    padding: @spacing@px;
+}
+QScrollArea#infoScroll > QWidget, QScrollArea#infoScroll > QWidget > QWidget, QScrollArea#lyricsScroll > QWidget, QScrollArea#lyricsScroll > QWidget > QWidget {
+    background: transparent;
+}
 QTextBrowser#releaseNotesList {
     background: @control@;
     color: @text@;
@@ -422,12 +434,19 @@ QTextBrowser#releaseNotesList {
 QWidget#releaseNotesViewport {
     background: @control@;
 }
-QScrollArea#dspScroll {
+QScrollArea#dspPanelScroll {
+    background: @panel@;
+    border: 1px solid @border@;
+    border-radius: @radius@px;
+    padding: @spacing@px;
+}
+QScrollArea#dspPanelScroll > QWidget, QScrollArea#dspPanelScroll > QWidget > QWidget {
+    background: transparent;
+}
+QScrollArea#dspPanelScroll QCheckBox, QScrollArea#dspPanelScroll QLabel[dspText="true"] {
     background: transparent;
     border: 0px;
-}
-QScrollArea#dspScroll > QWidget, QScrollArea#dspScroll > QWidget > QWidget {
-    background: transparent;
+    padding: 0px;
 }
 QHeaderView::section {
     background: @control@;
@@ -472,7 +491,11 @@ QPushButton:hover, QPushButton:pressed, QPushButton:checked {
     color: @text@;
 }
 QPushButton#absoluteDownloadButton, QPushButton#downloadAlbumButton {
+    background: transparent;
     padding: @spacing@px;
+}
+QPushButton#absoluteDownloadButton:hover, QPushButton#absoluteDownloadButton:pressed, QPushButton#absoluteDownloadButton:checked, QPushButton#downloadAlbumButton:hover, QPushButton#downloadAlbumButton:pressed, QPushButton#downloadAlbumButton:checked {
+    background: @selection@;
 }
 QPushButton#miscToolButton {
     background: @control@;

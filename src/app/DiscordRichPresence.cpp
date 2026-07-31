@@ -111,6 +111,12 @@ void DiscordRichPresence::setEnabled(bool value)
     else
     {
         clear();
+
+        if (socket && socket->state() == QLocalSocket::ConnectedState)
+        {
+            socket->waitForBytesWritten(120);
+        }
+
         disconnectSocket();
     }
 }
@@ -135,11 +141,17 @@ void DiscordRichPresence::setPlayback(const Track& track, bool playing, qint64 d
         return;
     }
 
+    if (!playing)
+    {
+        sendEmptyActivity();
+        return;
+    }
+
     if (forceTimestamp)
     {
         sendEmptyActivity();
         QTimer::singleShot(150, this, [this] {
-            if (enabled && connected && !currentTrack.path.isEmpty())
+            if (enabled && connected && currentPlaying && !currentTrack.path.isEmpty())
             {
                 sendCurrentActivity();
             }
@@ -282,8 +294,14 @@ void DiscordRichPresence::sendHandshake()
 
 void DiscordRichPresence::sendCurrentActivity()
 {
-    if (!connected || currentTrack.path.isEmpty())
+    if (!connected)
     {
+        return;
+    }
+
+    if (!currentPlaying || currentTrack.path.isEmpty())
+    {
+        sendEmptyActivity();
         return;
     }
 
@@ -300,7 +318,7 @@ void DiscordRichPresence::sendCurrentActivity()
     root.insert(QStringLiteral("nonce"), QString::number(++nonce));
     args.insert(QStringLiteral("pid"), int(QCoreApplication::applicationPid()));
     const QString state = album.isEmpty() || album.compare(title, Qt::CaseInsensitive) == 0
-        ? (currentPlaying ? QStringLiteral("playing") : QStringLiteral("paused"))
+        ? QStringLiteral("playing")
         : album;
 
     activity.insert(QStringLiteral("type"), 2);

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(r_audio_player VERSION 2.2.0 LANGUAGES C CXX)
+project(r_audio_player VERSION 2.3.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -14,7 +14,7 @@ file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/version.txt" CONTENT "${PROJECT_VERSIO
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 
-find_package(Qt6 REQUIRED COMPONENTS Widgets Network Concurrent)
+find_package(Qt6 REQUIRED COMPONENTS Widgets Network Concurrent OpenGLWidgets)
 find_package(Python3 COMPONENTS Interpreter QUIET)
 option(R_AUDIO_PLAYER_BUNDLE_LYRICSYNC_ML "Bundle lyricsync ml tools" ON)
 option(R_AUDIO_PLAYER_SETUP_LYRICSYNC_ML_AFTER_BUILD "Set up the lyricsync ml environment automatically after building" OFF)
@@ -53,12 +53,16 @@ qt_add_executable(r_audio_player
     src/lowend/LowEndValue.h
     src/app/AppSettings.cpp
     src/app/AppSettings.h
+    src/app/BackgroundImage.cpp
+    src/app/BackgroundImage.h
     src/app/ReleaseNotes.cpp
     src/app/ReleaseNotes.h
     src/app/PortablePaths.cpp
     src/app/PortablePaths.h
     src/app/DiscordRichPresence.cpp
     src/app/DiscordRichPresence.h
+    src/app/ListenAlongService.cpp
+    src/app/ListenAlongService.h
     src/app/Skin.cpp
     src/app/Skin.h
     src/audio/DspProcessor.cpp
@@ -78,6 +82,9 @@ qt_add_executable(r_audio_player
     src/media/LibraryScanner.h
     src/media/MediaTypes.h
     src/ui/ClickSlider.h
+    src/ui/ExactRowScroll.h
+    src/ui/GpuBackgroundWidget.cpp
+    src/ui/GpuBackgroundWidget.h
     src/ui/PlaylistTrackTreeWidget.cpp
     src/ui/PlaylistTrackTreeWidget.h
     src/ui/DspPanel.cpp
@@ -145,6 +152,8 @@ target_include_directories(r_audio_player PRIVATE
 
 target_compile_definitions(r_audio_player PRIVATE
     QT_NO_KEYWORDS
+    QT_DISABLE_DEPRECATED_BEFORE=0x060000
+    QT_DEPRECATED_WARNINGS_SINCE=0x060000
     APP_ID="${APP_ID}"
     APP_NAME="${APP_NAME}"
     APP_VERSION="${PROJECT_VERSION}"
@@ -154,6 +163,7 @@ target_link_libraries(r_audio_player PRIVATE
     Qt6::Widgets
     Qt6::Network
     Qt6::Concurrent
+    Qt6::OpenGLWidgets
     ${TAGLIB_TARGET}
     ZLIB::ZLIB
     FFmpeg::avformat
@@ -217,6 +227,64 @@ if(NOT APPLE)
     install(FILES resources/icons/app.png DESTINATION share/icons/hicolor/256x256/apps RENAME ${APP_ID}.png)
 endif()
 install(FILES ${CMAKE_BINARY_DIR}/version.txt DESTINATION bin)
+
+include(CTest)
+if(BUILD_TESTING)
+    find_package(Qt6 REQUIRED COMPONENTS Test)
+    qt_add_executable(r_audio_player_tests
+        tests/CoreTests.cpp
+        tests/MiniaudioImplementation.cpp
+        src/lowend/LowEndLexer.c
+        src/lowend/LowEndLexer.h
+        src/lowend/LowEndValue.c
+        src/lowend/LowEndValue.h
+        src/app/AppSettings.cpp
+        src/app/AppSettings.h
+        src/app/BackgroundImage.cpp
+        src/app/BackgroundImage.h
+        src/app/PortablePaths.cpp
+        src/app/PortablePaths.h
+        src/app/ReleaseNotes.cpp
+        src/app/ReleaseNotes.h
+        src/app/Skin.cpp
+        src/app/Skin.h
+        src/audio/DspProcessor.cpp
+        src/audio/DspProcessor.h
+        src/audio/LyricsSync.cpp
+        src/audio/LyricsSync.h
+        src/audio/VocalActivityModel.cpp
+        src/audio/VocalActivityModel.h
+        src/media/AudioDecoder.cpp
+        src/media/AudioDecoder.h
+        src/media/LibraryScanner.cpp
+        src/media/LibraryScanner.h
+        src/media/MediaTypes.h
+        src/ui/DspPanel.cpp
+        src/ui/DspPanel.h
+    )
+    target_include_directories(r_audio_player_tests PRIVATE src ${MINIAUDIO_INCLUDE_DIR})
+    target_compile_definitions(r_audio_player_tests PRIVATE
+        QT_NO_KEYWORDS
+        QT_DISABLE_DEPRECATED_BEFORE=0x060000
+        QT_DEPRECATED_WARNINGS_SINCE=0x060000
+    )
+    target_link_libraries(r_audio_player_tests PRIVATE
+        Qt6::Test
+        Qt6::Widgets
+        ${TAGLIB_TARGET}
+        FFmpeg::avformat
+        FFmpeg::avcodec
+        FFmpeg::avutil
+        FFmpeg::swresample
+        r_cd_ripper
+    )
+    add_dependencies(r_audio_player_tests r_cd_ripper)
+    add_test(NAME core COMMAND r_audio_player_tests)
+    set_tests_properties(core PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
+    if(NOT WIN32)
+        set_tests_properties(core PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    endif()
+endif()
 
 if(WIN32)
     option(R_AUDIO_PLAYER_DEPLOY_AFTER_BUILD "Deploy runtime files after build" ON)

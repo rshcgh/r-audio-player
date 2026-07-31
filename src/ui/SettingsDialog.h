@@ -23,12 +23,19 @@ public:
     explicit SettingsDialog(const AppSettings& settings, QWidget* parent = nullptr);
 
     AppSettings selectedSettings() const;
+    void setListenAlongState(const QString& status, const QString& invite = {});
 
 Q_SIGNALS:
     void rescanRequested();
     void skinPreviewRequested(const QString& skinName);
     void backgroundPreviewRequested(const QString& path, bool fill);
+    void coverSizePreviewRequested(int size);
+    void albumCoverSizePreviewRequested(int size);
     void lowEndRestartRequested(bool saveMode);
+    void listenAlongHostRequested();
+    void listenAlongStopHostRequested();
+    void listenAlongJoinRequested(const QString& invite);
+    void listenAlongLeaveRequested();
 
 private:
     AppSettings base;
@@ -66,7 +73,10 @@ private:
     QCheckBox* lowEndSaveMode = nullptr;
     QSpinBox* visualizerRefresh = nullptr;
     QDoubleSpinBox* visualizerSlope = nullptr;
+    QDoubleSpinBox* visualizerFactor = nullptr;
     QComboBox* visualizerWeighting = nullptr;
+    QSpinBox* progressBarRefresh = nullptr;
+    QCheckBox* gpuAnimatedBackground = nullptr;
     QSpinBox* drivePollInterval = nullptr;
     QSpinBox* rescanDebounce = nullptr;
     QListWidget* skinLocations = nullptr;
@@ -78,6 +88,8 @@ private:
     QLineEdit* lastfmPassword = nullptr;
     QLineEdit* lastfmSessionKey = nullptr;
     QLabel* lastfmStatus = nullptr;
+    QLineEdit* listenAlongInvite = nullptr;
+    QLabel* listenAlongStatus = nullptr;
     DspPanel* dsp = nullptr;
     QNetworkAccessManager network;
     QHash<QString, QLineEdit*> skinTextFields;

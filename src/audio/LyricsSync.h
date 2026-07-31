@@ -25,7 +25,7 @@ struct LyricsSyncResult
 class LyricsSync
 {
 public:
-    static LyricsSyncResult sync(const QString& lyrics, const QString& audioPath, qint64 durationHintMs = 0, bool useMl = true, std::shared_ptr<std::atomic_bool> cancel = {});
+    static LyricsSyncResult sync(const QString& lyrics, const QString& audioPath, qint64 durationHintMs = 0, bool useMl = true, std::shared_ptr<std::atomic_bool> cancel = {}, std::shared_ptr<std::atomic_int> progress = {});
     static bool hasCachedSync(const QString& lyrics, const QString& audioPath, qint64 durationHintMs = 0, bool useMl = true);
     static bool hasEmbeddedTiming(const QString& lyrics, qint64 durationHintMs = 0);
     static int deleteAllCachedLyrics();

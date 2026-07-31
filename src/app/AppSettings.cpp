@@ -34,7 +34,10 @@ namespace
     constexpr const char* kLyricsUseMl = "advanced/lyricsUseMl";
     constexpr const char* kVisualizerRefreshMs = "advanced/visualizerRefreshMs";
     constexpr const char* kVisualizerSlope = "advanced/visualizerSlopeDbPerOctave";
+    constexpr const char* kVisualizerFactor = "advanced/visualizerFactor";
     constexpr const char* kVisualizerWeighting = "advanced/visualizerWeighting";
+    constexpr const char* kProgressBarRefreshMs = "advanced/progressBarRefreshMs";
+    constexpr const char* kGpuAnimatedBackground = "advanced/gpuAnimatedBackground";
     constexpr const char* kLowEndSaveMode = "lowend/saveMode";
     constexpr const char* kSavedInterfaceMode = "lowend/savedInterfaceMode";
     constexpr const char* kOutputDeviceName = "playback/outputDeviceName";
@@ -101,7 +104,10 @@ void AppSettings::load()
     lyricsUseMl = s.value(kLyricsUseMl, lyricsUseMl).toBool();
     visualizerRefreshMs = std::clamp(s.value(kVisualizerRefreshMs, visualizerRefreshMs).toInt(), 1, 1000);
     visualizerSlopeDbPerOctave = std::clamp(s.value(kVisualizerSlope, visualizerSlopeDbPerOctave).toDouble(), -24.0, 24.0);
+    visualizerFactor = std::clamp(s.value(kVisualizerFactor, visualizerFactor).toDouble(), 0.05, 16.0);
     visualizerWeighting = s.value(kVisualizerWeighting, visualizerWeighting).toString();
+    progressBarRefreshMs = std::clamp(s.value(kProgressBarRefreshMs, progressBarRefreshMs).toInt(), 8, 1000);
+    gpuAnimatedBackground = s.value(kGpuAnimatedBackground, gpuAnimatedBackground).toBool();
     lowEndSaveMode = s.value(kLowEndSaveMode, lowEndSaveMode).toBool();
     savedInterfaceMode = s.value(kSavedInterfaceMode, savedInterfaceMode).toString().toLower();
     if (savedInterfaceMode != QStringLiteral("lowend")) savedInterfaceMode = QStringLiteral("gui");
@@ -180,7 +186,10 @@ void AppSettings::save() const
     s.setValue(kLyricsUseMl, lyricsUseMl);
     s.setValue(kVisualizerRefreshMs, visualizerRefreshMs);
     s.setValue(kVisualizerSlope, visualizerSlopeDbPerOctave);
+    s.setValue(kVisualizerFactor, visualizerFactor);
     s.setValue(kVisualizerWeighting, visualizerWeighting);
+    s.setValue(kProgressBarRefreshMs, progressBarRefreshMs);
+    s.setValue(kGpuAnimatedBackground, gpuAnimatedBackground);
     s.setValue(kLowEndSaveMode, lowEndSaveMode);
     s.setValue(kSavedInterfaceMode, savedInterfaceMode);
     s.setValue(kOutputDeviceName, outputDeviceName);

@@ -15,6 +15,7 @@ public:
     void setIncludeIncompleteMetadata(bool enabled);
     void setRemoteTracks(const QVector<Track>& tracks);
     void setCdTracks(const QVector<Track>& tracks);
+    void clearTransientTracks();
     void scan(const QStringList& roots);
     const QVector<Track>& tracks() const;
     const QVector<Album>& albums() const;
@@ -30,9 +31,14 @@ private:
     QVector<Album> allAlbums;
     QVector<Track> remoteTracks;
     QVector<Track> cdTracks;
+    QVector<QString> basicTrackSearch;
+    QVector<QString> extendedTrackSearch;
+    QVector<QString> basicAlbumSearch;
     bool includeIncompleteMetadata = false;
 
     static bool isAudioFile(const QString& path);
     static Track readTrack(const QString& path, int id);
+    void rebuildCombinedTracks();
     void rebuildAlbums();
+    void rebuildSearchIndexes();
 };

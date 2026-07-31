@@ -13,6 +13,7 @@
 #include <QDir>
 #include <QDirIterator>
 #include <QElapsedTimer>
+#include <QEvent>
 #include <QFile>
 #include <QFileInfo>
 #include <QFileDevice>
@@ -30,7 +31,10 @@
 #include <QLockFile>
 #include <QPlainTextEdit>
 #include <QProcess>
+#include <QPushButton>
+#include <QDialogButtonBox>
 #include <QScreen>
+#include <QSaveFile>
 #include <QSet>
 #include <QStandardPaths>
 #include <QTimer>
@@ -59,11 +63,53 @@
 #endif
 
 #ifndef APP_VERSION
-#define APP_VERSION "2.2.0"
+#define APP_VERSION "2.3.0"
 #endif
 
 namespace
 {
+    class LowercaseStandardButtonFilter final : public QObject
+    {
+    protected:
+        bool eventFilter(QObject* watched, QEvent* event) override
+        {
+            if ((event->type() != QEvent::Show && event->type() != QEvent::Polish) || !qobject_cast<QPushButton*>(watched))
+            {
+                return QObject::eventFilter(watched, event);
+            }
+
+            auto* button = static_cast<QPushButton*>(watched);
+            QDialogButtonBox* box = nullptr;
+
+            for (QObject* parent = button->parent(); parent && !box; parent = parent->parent())
+            {
+                box = qobject_cast<QDialogButtonBox*>(parent);
+            }
+
+            if (!box)
+            {
+                return QObject::eventFilter(watched, event);
+            }
+
+            const QDialogButtonBox::StandardButton standard = box->standardButton(button);
+
+            if (standard == QDialogButtonBox::Yes || standard == QDialogButtonBox::YesToAll)
+            {
+                button->setText(QStringLiteral("y"));
+            }
+            else if (standard == QDialogButtonBox::No || standard == QDialogButtonBox::NoToAll)
+            {
+                button->setText(QStringLiteral("x"));
+            }
+            else if (standard != QDialogButtonBox::NoButton)
+            {
+                button->setText(button->text().remove(QLatin1Char('&')).toLower());
+            }
+
+            return QObject::eventFilter(watched, event);
+        }
+    };
+
     int parseOneBased(const QString& text, bool* ok)
     {
         const QByteArray bytes = text.toLatin1();
@@ -959,7 +1005,24 @@ namespace
             QFile::remove(zipPath);
             QNetworkRequest request{QUrl(pendingUpdateAssetUrl)};
             request.setRawHeader("User-Agent", "r-audio-player-low-end");
+            auto output = std::make_shared<QSaveFile>(zipPath);
+
+            if (!output->open(QIODevice::WriteOnly))
+            {
+                write(QStringLiteral("could not save update zip"));
+                return;
+            }
+
+            auto writeFailed = std::make_shared<bool>(false);
             QNetworkReply* reply = network.get(request);
+            QObject::connect(reply, &QIODevice::readyRead, this, [reply, output, writeFailed] {
+                const QByteArray chunk = reply->readAll();
+
+                if (!chunk.isEmpty() && output->write(chunk) != chunk.size())
+                {
+                    *writeFailed = true;
+                }
+            });
             QObject::connect(reply, &QNetworkReply::downloadProgress, this, [this](qint64 received, qint64 total) {
                 if (total <= 0)
                 {
@@ -975,25 +1038,30 @@ namespace
                     flushOutput();
                 }
             });
-            QObject::connect(reply, &QNetworkReply::finished, this, [this, reply, zipPath, updateDir] {
+            QObject::connect(reply, &QNetworkReply::finished, this, [this, reply, output, writeFailed, zipPath, updateDir] {
+                const QByteArray tail = reply->readAll();
+
+                if (!tail.isEmpty() && output->write(tail) != tail.size())
+                {
+                    *writeFailed = true;
+                }
+
+                const bool downloaded = reply->error() == QNetworkReply::NoError && !*writeFailed && output->commit();
+
+                if (!downloaded)
+                {
+                    output->cancelWriting();
+                }
+
                 reply->deleteLater();
 
-                if (reply->error() != QNetworkReply::NoError)
+                if (!downloaded)
                 {
-                    write(QStringLiteral("update download failed: %1").arg(reply->errorString()));
+                    const QString reason = reply->error() == QNetworkReply::NoError ? QStringLiteral("could not save update zip") : reply->errorString();
+                    write(QStringLiteral("update download failed: %1").arg(reason));
                     return;
                 }
 
-                QFile file(zipPath);
-
-                if (!file.open(QIODevice::WriteOnly))
-                {
-                    write(QStringLiteral("could not save update zip"));
-                    return;
-                }
-
-                file.write(reply->readAll());
-                file.close();
                 const QString targetDir = QCoreApplication::applicationDirPath();
                 const QString exePath = QCoreApplication::applicationFilePath();
                 const QString extractDir = QDir(updateDir).filePath(QStringLiteral("extracted"));
@@ -1389,28 +1457,48 @@ namespace
             write(QStringLiteral("downloading: %1").arg(track->title));
             QNetworkRequest request{QUrl(track->path)};
             request.setRawHeader("User-Agent", "r audio player low-end");
+            auto output = std::make_shared<QSaveFile>(target);
+
+            if (!output->open(QIODevice::WriteOnly))
+            {
+                pendingAbsoluteDownloads.remove(track->path);
+                write(QStringLiteral("download save failed: %1").arg(target));
+                return;
+            }
+
+            auto writeFailed = std::make_shared<bool>(false);
             QNetworkReply* reply = network.get(request);
-            QObject::connect(reply, &QNetworkReply::finished, this, [this, reply, url = track->path, target] {
+            QObject::connect(reply, &QIODevice::readyRead, this, [reply, output, writeFailed] {
+                const QByteArray chunk = reply->readAll();
+
+                if (!chunk.isEmpty() && output->write(chunk) != chunk.size())
+                {
+                    *writeFailed = true;
+                }
+            });
+            QObject::connect(reply, &QNetworkReply::finished, this, [this, reply, output, writeFailed, url = track->path, target] {
                 pendingAbsoluteDownloads.remove(url);
-                const QByteArray bytes = reply->readAll();
+                const QByteArray tail = reply->readAll();
+
+                if (!tail.isEmpty() && output->write(tail) != tail.size())
+                {
+                    *writeFailed = true;
+                }
+
+                const bool downloaded = reply->error() == QNetworkReply::NoError && !*writeFailed && output->commit();
+
+                if (!downloaded)
+                {
+                    output->cancelWriting();
+                }
+
                 reply->deleteLater();
 
-                if (bytes.isEmpty())
+                if (!downloaded)
                 {
                     write(QStringLiteral("download failed: %1").arg(url));
                     return;
                 }
-
-                QFile file(target);
-
-                if (!file.open(QIODevice::WriteOnly))
-                {
-                    write(QStringLiteral("download save failed: %1").arg(target));
-                    return;
-                }
-
-                file.write(bytes);
-                file.close();
                 write(QStringLiteral("downloaded: %1").arg(QFileInfo(target).fileName()));
             });
         }
@@ -2460,6 +2548,7 @@ namespace
             player.setVolume(settings.volume);
             player.setDspSettings(settings.dsp);
             player.setOutputConfig(settings.outputDeviceName, settings.outputSampleRate, settings.outputChannels);
+            player.setPositionRefreshMs(settings.progressBarRefreshMs);
             player.setQueuePlaybackEnabled(settings.autoplay);
             library.setIncludeIncompleteMetadata(settings.includeIncompleteMetadata);
             discordPresence.setEnabled(settings.discordRichPresence);
@@ -2928,6 +3017,12 @@ namespace
             if (k == QStringLiteral("lyricsml") || k == QStringLiteral("lyricsyncml") || k == QStringLiteral("mllyrics")) return QStringLiteral("lyric sync ml: %1").arg(boolText(settings.lyricsUseMl));
             if (k == QStringLiteral("discord") || k == QStringLiteral("discordpresence") || k == QStringLiteral("richpresence")) return QStringLiteral("discord rich presence: %1").arg(boolText(settings.discordRichPresence));
             if (k == QStringLiteral("watchdrives") || k == QStringLiteral("drivewatcher")) return QStringLiteral("drive watcher: %1").arg(boolText(settings.watchMountedVolumes));
+            if (k == QStringLiteral("gpubackgrounds") || k == QStringLiteral("gpuanimatedbackground")) return QStringLiteral("gpu animated backgrounds: %1").arg(boolText(settings.gpuAnimatedBackground));
+            if (k == QStringLiteral("visualizerrefresh")) return QStringLiteral("visualizer refresh: %1 ms").arg(settings.visualizerRefreshMs);
+            if (k == QStringLiteral("visualizerslope")) return QStringLiteral("visualizer slope: %1 db/oct").arg(settings.visualizerSlopeDbPerOctave);
+            if (k == QStringLiteral("visualizerfactor")) return QStringLiteral("visualizer factor: %1").arg(settings.visualizerFactor);
+            if (k == QStringLiteral("visualizerweighting")) return QStringLiteral("visualizer weighting: %1").arg(settings.visualizerWeighting);
+            if (k == QStringLiteral("progressrefresh") || k == QStringLiteral("progressbarrefresh")) return QStringLiteral("progress bar refresh: %1 ms").arg(settings.progressBarRefreshMs);
             if (k == QStringLiteral("volume")) return QStringLiteral("volume: %1").arg(int(player.volume() * 100.0 + 0.5));
             if (k == QStringLiteral("outputdevice")) return QStringLiteral("output device: %1").arg(settings.outputDeviceName.isEmpty() ? QStringLiteral("default") : settings.outputDeviceName);
             if (k == QStringLiteral("outputrate")) return QStringLiteral("output rate: %1").arg(settings.outputSampleRate);
@@ -3042,7 +3137,8 @@ namespace
             writeSettingCategory(QStringLiteral("mode"), QStringList{ QStringLiteral("save mode"), QStringLiteral("saved mode") }, needle, &wroteAny);
             writeSettingCategory(QStringLiteral("playback"), QStringList{ QStringLiteral("volume"), QStringLiteral("autoplay"), QStringLiteral("gapless"), QStringLiteral("restore queue"), QStringLiteral("playback errors") }, needle, &wroteAny);
             writeSettingCategory(QStringLiteral("library"), QStringList{ QStringLiteral("scan on start"), QStringLiteral("incomplete metadata"), QStringLiteral("drive watcher"), QStringLiteral("drive poll"), QStringLiteral("rescan debounce") }, needle, &wroteAny);
-            writeSettingCategory(QStringLiteral("lyric sync"), QStringList{ QStringLiteral("lyric sync ml") }, needle, &wroteAny);
+            writeSettingCategory(QStringLiteral("lyric sync"), QStringList{ QStringLiteral("gpu animated backgrounds"), QStringLiteral("lyric sync ml") }, needle, &wroteAny);
+            writeSettingCategory(QStringLiteral("visualizer"), QStringList{ QStringLiteral("visualizer refresh"), QStringLiteral("visualizer slope"), QStringLiteral("visualizer factor"), QStringLiteral("visualizer weighting"), QStringLiteral("progress bar refresh") }, needle, &wroteAny);
             QStringList downloadSettings{ QStringLiteral("download location"), QStringLiteral("absolute covers"), QStringLiteral("check updates") };
             writeSettingCategory(QStringLiteral("downloads"), downloadSettings, needle, &wroteAny);
             writeSettingCategory(QStringLiteral("output"), QStringList{ QStringLiteral("output device"), QStringLiteral("output rate"), QStringLiteral("output channels") }, needle, &wroteAny);
@@ -3065,8 +3161,9 @@ namespace
             else if (k == QStringLiteral("incomplete") || k == QStringLiteral("incompletemetadata")) settings.includeIncompleteMetadata = value;
             else if (k == QStringLiteral("errors") || k == QStringLiteral("playbackerrors")) settings.showPlaybackErrors = value;
             else if (k == QStringLiteral("absolutecovers")) settings.absoluteCoverCache = value;
-else if (k == QStringLiteral("checkupdates") || k == QStringLiteral("updates") || k == QStringLiteral("updatechecker")) settings.checkForUpdates = value;
+            else if (k == QStringLiteral("checkupdates") || k == QStringLiteral("updates") || k == QStringLiteral("updatechecker")) settings.checkForUpdates = value;
             else if (k == QStringLiteral("lyricsml") || k == QStringLiteral("lyricsyncml") || k == QStringLiteral("mllyrics")) settings.lyricsUseMl = value;
+            else if (k == QStringLiteral("gpubackgrounds") || k == QStringLiteral("gpuanimatedbackground")) settings.gpuAnimatedBackground = value;
             else if (k == QStringLiteral("discord") || k == QStringLiteral("discordpresence") || k == QStringLiteral("richpresence")) settings.discordRichPresence = value;
             else if (k == QStringLiteral("watchdrives") || k == QStringLiteral("drivewatcher")) settings.watchMountedVolumes = value;
             else if (k == QStringLiteral("dsp")) settings.dsp.enabled = value;
@@ -3141,6 +3238,33 @@ else if (k == QStringLiteral("checkupdates") || k == QStringLiteral("updates") |
             {
                 if (!parseIntValue(value, 250, 30000, &ivalue)) return false;
                 settings.rescanDebounceMs = ivalue;
+            }
+            else if (k == QStringLiteral("visualizerrefresh"))
+            {
+                if (!parseIntValue(value, 1, 1000, &ivalue)) return false;
+                settings.visualizerRefreshMs = ivalue;
+            }
+            else if (k == QStringLiteral("progressrefresh") || k == QStringLiteral("progressbarrefresh"))
+            {
+                if (!parseIntValue(value, 8, 1000, &ivalue)) return false;
+                settings.progressBarRefreshMs = ivalue;
+            }
+            else if (k == QStringLiteral("visualizerslope"))
+            {
+                if (!parseDoubleValue(value, -24.0, 24.0, &dvalue)) return false;
+                settings.visualizerSlopeDbPerOctave = dvalue;
+            }
+            else if (k == QStringLiteral("visualizerfactor"))
+            {
+                if (!parseDoubleValue(value, 0.05, 16.0, &dvalue)) return false;
+                settings.visualizerFactor = dvalue;
+            }
+            else if (k == QStringLiteral("visualizerweighting"))
+            {
+                const QString weighting = value.toLower();
+
+                if (weighting != QStringLiteral("none") && weighting != QStringLiteral("a") && weighting != QStringLiteral("bass")) return false;
+                settings.visualizerWeighting = weighting;
             }
             else if (k == QStringLiteral("downloads") || k == QStringLiteral("downloadlocation")) settings.downloadLocation = value;
             else if (k == QStringLiteral("outputdevice")) settings.outputDeviceName = value == QStringLiteral("default") ? QString() : value;
@@ -3580,8 +3704,9 @@ else if (k == QStringLiteral("checkupdates") || k == QStringLiteral("updates") |
 
 int main(int argc, char** argv)
 {
-    QApplication::setAttribute(Qt::AA_UseDesktopOpenGL);
     QApplication app(argc, argv);
+    LowercaseStandardButtonFilter lowercaseStandardButtons;
+    app.installEventFilter(&lowercaseStandardButtons);
     QCoreApplication::setApplicationName(QStringLiteral(APP_NAME));
     QCoreApplication::setOrganizationName(QStringLiteral("rshc"));
     QCoreApplication::setOrganizationDomain(QStringLiteral("github.com/rshc/r-audio-player"));

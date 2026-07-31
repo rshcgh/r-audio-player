@@ -10,7 +10,7 @@ struct AppSettings
     QStringList folders;
     bool autoplay = true;
     double volume = 1.0;
-    int coverSize = 140;
+    int coverSize = 133;
     bool showTrackNumbers = true;
     bool showTrackArtists = true;
     bool showTrackHeader = true;
@@ -18,7 +18,7 @@ struct AppSettings
     bool showCoverWindow = true;
     bool showVisualizer = true;
     bool showAlbumCovers = true;
-    int albumCoverSize = 29;
+    int albumCoverSize = 30;
     bool fillBackground = true;
     bool restoreQueue = true;
     bool preferPauseOverPlay = false;
@@ -35,7 +35,10 @@ struct AppSettings
     bool lyricsUseMl = true;
     int visualizerRefreshMs = 33;
     double visualizerSlopeDbPerOctave = 4.5;
+    double visualizerFactor = 1.0;
     QString visualizerWeighting = QStringLiteral("none");
+    int progressBarRefreshMs = 33;
+    bool gpuAnimatedBackground = true;
     bool lowEndSaveMode = true;
     QString savedInterfaceMode = QStringLiteral("gui");
     QString outputDeviceName;

@@ -11,6 +11,7 @@
 #include <QDateTime>
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -20,6 +21,7 @@
 #include <QStringList>
 #include <QTemporaryDir>
 #include <QStandardPaths>
+#include <QTextBoundaryFinder>
 #include <QThread>
 
 #include <atomic>
@@ -39,6 +41,15 @@ struct VocalSegment
     double strength = 0.0;
 };
 
+struct PlainLyricLine
+{
+    QString text;
+    bool stanzaBreakBefore = false;
+    bool sectionBreakBefore = false;
+    bool adlib = false;
+    int repeatOf = -1;
+};
+
 QString cleanLyricLine(QString line)
 {
     line.replace(QRegularExpression(QStringLiteral("\\[[^\\]]*\\]")), QString());
@@ -48,12 +59,15 @@ QString cleanLyricLine(QString line)
     return line.simplified();
 }
 
-QVector<QString> splitPlainLyrics(const QString& lyrics)
+QVector<PlainLyricLine> splitPlainLyrics(const QString& lyrics)
 {
-    QVector<QString> lines;
+    QVector<PlainLyricLine> lines;
     QString normalized = lyrics;
     normalized.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
     normalized.replace(QChar('\r'), QChar('\n'));
+    bool pendingStanzaBreak = false;
+    bool pendingSectionBreak = false;
+    QHash<QString, int> firstOccurrence;
 
     for (const QString& raw : normalized.split(QChar('\n')))
     {
@@ -61,11 +75,17 @@ QVector<QString> splitPlainLyrics(const QString& lyrics)
 
         if (trimmed.isEmpty())
         {
+            if (!lines.isEmpty())
+            {
+                pendingStanzaBreak = true;
+            }
+
             continue;
         }
 
         if (QRegularExpression(QStringLiteral("^\\[[^\\]]+\\]$"), QRegularExpression::CaseInsensitiveOption).match(trimmed).hasMatch())
         {
+            pendingSectionBreak = !lines.isEmpty();
             continue;
         }
 
@@ -73,7 +93,23 @@ QVector<QString> splitPlainLyrics(const QString& lyrics)
 
         if (!cleaned.isEmpty())
         {
-            lines << cleaned;
+            PlainLyricLine line;
+            line.text = cleaned;
+            line.stanzaBreakBefore = pendingStanzaBreak;
+            line.sectionBreakBefore = pendingSectionBreak;
+            line.adlib = (cleaned.startsWith(QLatin1Char('(')) && cleaned.endsWith(QLatin1Char(')')))
+                || (cleaned.startsWith(QLatin1Char('{')) && cleaned.endsWith(QLatin1Char('}')));
+            const QString key = cleaned.toCaseFolded();
+            line.repeatOf = firstOccurrence.value(key, -1);
+
+            if (!firstOccurrence.contains(key))
+            {
+                firstOccurrence.insert(key, lines.size());
+            }
+
+            lines << line;
+            pendingStanzaBreak = false;
+            pendingSectionBreak = false;
         }
     }
 
@@ -151,13 +187,18 @@ QVector<SyncedLyricLine> parseTimedLyrics(const QString& lyrics, qint64 duration
 
 int syllableWeight(const QString& text)
 {
-    const QString lower = text.toLower();
+    const QString lower = text.normalized(QString::NormalizationForm_D).toLower();
     int syllables = 0;
     bool inVowel = false;
 
     for (QChar c : lower)
     {
-        const bool vowel = QStringLiteral("aeiouyáéíóúàèìòùäëïöüâêîôûæøå").contains(c);
+        if (c.category() == QChar::Mark_NonSpacing || c.category() == QChar::Mark_SpacingCombining || c.category() == QChar::Mark_Enclosing)
+        {
+            continue;
+        }
+
+        const bool vowel = QStringLiteral("aeiouy").contains(c);
 
         if (vowel && !inVowel)
         {
@@ -381,7 +422,8 @@ QVector<PhraseRegion> buildPhraseRegions(const QVector<VocalFrame>& frames, qint
     return regions;
 }
 
-double scoreAt(const QVector<VocalFrame>& frames, qint64 timeMs)
+template <typename Member>
+double frameValueAt(const QVector<VocalFrame>& frames, qint64 timeMs, Member member)
 {
     if (frames.isEmpty())
     {
@@ -392,45 +434,34 @@ double scoreAt(const QVector<VocalFrame>& frames, qint64 timeMs)
 
     if (it == frames.begin())
     {
-        return it->score;
+        return (*it).*member;
     }
 
     if (it == frames.end())
     {
-        return frames.last().score;
+        return frames.last().*member;
     }
 
     const VocalFrame& right = *it;
     const VocalFrame& left = *(it - 1);
     const qint64 span = qMax<qint64>(1, right.timeMs - left.timeMs);
     const double ratio = double(timeMs - left.timeMs) / double(span);
-    return left.score * (1.0 - ratio) + right.score * ratio;
+    return (left.*member) * (1.0 - ratio) + (right.*member) * ratio;
+}
+
+double scoreAt(const QVector<VocalFrame>& frames, qint64 timeMs)
+{
+    return frameValueAt(frames, timeMs, &VocalFrame::score);
 }
 
 double onsetAt(const QVector<VocalFrame>& frames, qint64 timeMs)
 {
-    if (frames.isEmpty())
-    {
-        return 0.0;
-    }
+    return frameValueAt(frames, timeMs, &VocalFrame::onset);
+}
 
-    auto it = std::lower_bound(frames.begin(), frames.end(), timeMs, [](const VocalFrame& frame, qint64 value) { return frame.timeMs < value; });
-
-    if (it == frames.begin())
-    {
-        return it->onset;
-    }
-
-    if (it == frames.end())
-    {
-        return frames.last().onset;
-    }
-
-    const VocalFrame& right = *it;
-    const VocalFrame& left = *(it - 1);
-    const qint64 span = qMax<qint64>(1, right.timeMs - left.timeMs);
-    const double ratio = double(timeMs - left.timeMs) / double(span);
-    return left.onset * (1.0 - ratio) + right.onset * ratio;
+double energyAt(const QVector<VocalFrame>& frames, qint64 timeMs)
+{
+    return frameValueAt(frames, timeMs, &VocalFrame::energy);
 }
 
 QVector<qint64> buildOnsets(const QVector<VocalFrame>& frames, const QVector<PhraseRegion>& regions)
@@ -466,14 +497,16 @@ QVector<qint64> buildOnsets(const QVector<VocalFrame>& frames, const QVector<Phr
         onsets << region.startMs;
         qint64 last = region.startMs;
         double lastStrength = scoreAt(frames, region.startMs);
+        const auto firstFrame = std::lower_bound(frames.begin(), frames.end(), region.startMs + 80, [](const VocalFrame& frame, qint64 time) {
+            return frame.timeMs < time;
+        });
+        const auto finalFrame = std::upper_bound(firstFrame, frames.end(), region.endMs - 70, [](qint64 time, const VocalFrame& frame) {
+            return time < frame.timeMs;
+        });
 
-        for (const VocalFrame& frame : frames)
+        for (auto frameIt = firstFrame; frameIt != finalFrame; ++frameIt)
         {
-            if (frame.timeMs < region.startMs + 80 || frame.timeMs > region.endMs - 70)
-            {
-                continue;
-            }
-
+            const VocalFrame& frame = *frameIt;
             const bool enoughGap = frame.timeMs - last >= 135;
             const bool strongOnset = frame.onset >= onsetGate && frame.score >= scoreGate;
             const bool softOnset = frame.onset >= onsetGate * 0.68 && frame.score >= qMax(0.13, scoreGate * 0.74) && frame.score >= lastStrength * 0.76;
@@ -652,6 +685,14 @@ struct MlAttempt
 bool cancelled(const std::shared_ptr<std::atomic_bool>& cancel)
 {
     return cancel && cancel->load();
+}
+
+void reportProgress(const std::shared_ptr<std::atomic_int>& progress, int value)
+{
+    if (progress)
+    {
+        progress->store(qBound(0, value, 100), std::memory_order_relaxed);
+    }
 }
 
 void drainProcessOutput(QProcess& process, QString* output)
@@ -1243,7 +1284,7 @@ MlAttempt tryMlLyricsSync(const QString& lyrics, const QString& audioPath, qint6
     return attempt;
 }
 
-QVector<SyncedLyricLine> alignPlainLyrics(const QVector<QString>& textLines, const QVector<VocalFrame>& frames, const QVector<PhraseRegion>& regions, qint64 durationMs)
+QVector<SyncedLyricLine> alignPlainLyricsBaseline(const QVector<PlainLyricLine>& textLines, const QVector<VocalFrame>& frames, const QVector<PhraseRegion>& regions, qint64 durationMs)
 {
     QVector<SyncedLyricLine> out;
 
@@ -1258,9 +1299,9 @@ QVector<SyncedLyricLine> alignPlainLyrics(const QVector<QString>& textLines, con
     weights.reserve(textLines.size());
     double totalWeight = 0.0;
 
-    for (const QString& line : textLines)
+    for (const PlainLyricLine& line : textLines)
     {
-        const double weight = double(durationTargetForLine(line));
+        const double weight = double(durationTargetForLine(line.text));
         weights << weight;
         totalWeight += weight;
     }
@@ -1271,10 +1312,10 @@ QVector<SyncedLyricLine> alignPlainLyrics(const QVector<QString>& textLines, con
 
     for (int i = 0; i < textLines.size(); ++i)
     {
-        const qint64 nominalDuration = durationTargetForLine(textLines[i]);
-        const int words = textLines[i].split(QRegularExpression(QStringLiteral("\\s+")), Qt::SkipEmptyParts).size();
-        const bool veryShort = words <= 2 && textLines[i].size() <= 14;
-        const bool compactRun = veryShort && ((i > 0 && textLines[i - 1].split(QRegularExpression(QStringLiteral("\\s+")), Qt::SkipEmptyParts).size() <= 3) || (i + 1 < textLines.size() && textLines[i + 1].split(QRegularExpression(QStringLiteral("\\s+")), Qt::SkipEmptyParts).size() <= 3));
+        const qint64 nominalDuration = durationTargetForLine(textLines[i].text);
+        const int words = textLines[i].text.split(QRegularExpression(QStringLiteral("\\s+")), Qt::SkipEmptyParts).size();
+        const bool veryShort = words <= 2 && textLines[i].text.size() <= 14;
+        const bool compactRun = veryShort && ((i > 0 && textLines[i - 1].text.split(QRegularExpression(QStringLiteral("\\s+")), Qt::SkipEmptyParts).size() <= 3) || (i + 1 < textLines.size() && textLines[i + 1].text.split(QRegularExpression(QStringLiteral("\\s+")), Qt::SkipEmptyParts).size() <= 3));
         const double centerBias = compactRun ? 0.06 : (veryShort ? 0.10 : 0.22);
         const double centerRatio = totalWeight > 0.0 ? (consumed + weights[i] * centerBias) / totalWeight : double(i) / qMax(1, textLines.size());
         const qint64 expected = weightedRegionTime(regions, centerRatio);
@@ -1300,7 +1341,7 @@ QVector<SyncedLyricLine> alignPlainLyrics(const QVector<QString>& textLines, con
         SyncedLyricLine line;
         line.startMs = qBound(firstMs, start, latest);
         line.endMs = qMin(lastMs, line.startMs + nominalDuration);
-        line.text = textLines[i];
+        line.text = textLines[i].text;
         const double vocal = scoreAt(frames, line.startMs);
         const double onset = onsetAt(frames, line.startMs);
         line.confidence = frames.isEmpty() ? 0.22 : qBound(0.26, 0.38 + vocal * 0.34 + onset * 0.18 + (onsets.contains(line.startMs) ? 0.10 : 0.0), 0.94);
@@ -1324,10 +1365,673 @@ QVector<SyncedLyricLine> alignPlainLyrics(const QVector<QString>& textLines, con
     return out;
 }
 
+int enhancedSyllableWeight(const QString& text)
+{
+    const QString decomposed = text.normalized(QString::NormalizationForm_D).toCaseFolded();
+    int vowelGroups = 0;
+    int denseScriptUnits = 0;
+    int joinedScriptLetters = 0;
+    bool inVowel = false;
+
+    for (QChar character : decomposed)
+    {
+        const uint code = character.unicode();
+        const bool vowel = code == 'a' || code == 'e' || code == 'i' || code == 'o' || code == 'u' || code == 'y'
+            || code == 0x0430 || code == 0x0435 || code == 0x0451 || code == 0x0438 || code == 0x043e || code == 0x0443 || code == 0x044b || code == 0x044d || code == 0x044e || code == 0x044f
+            || code == 0x03b1 || code == 0x03b5 || code == 0x03b7 || code == 0x03b9 || code == 0x03bf || code == 0x03c5 || code == 0x03c9;
+
+        if (vowel && !inVowel)
+        {
+            ++vowelGroups;
+        }
+
+        inVowel = vowel;
+        const QChar::Script script = character.script();
+
+        if (script == QChar::Script_Han
+            || script == QChar::Script_Hiragana
+            || script == QChar::Script_Katakana
+            || script == QChar::Script_Hangul
+            || script == QChar::Script_Thai
+            || script == QChar::Script_Lao
+            || script == QChar::Script_Khmer)
+        {
+            ++denseScriptUnits;
+        }
+        else if (character.isLetter() && (script == QChar::Script_Arabic || script == QChar::Script_Hebrew))
+        {
+            ++joinedScriptLetters;
+        }
+    }
+
+    static const QRegularExpression wordExpression(QStringLiteral("[\\p{L}\\p{N}]+"), QRegularExpression::UseUnicodePropertiesOption);
+    int words = 0;
+    auto matches = wordExpression.globalMatch(text);
+
+    while (matches.hasNext())
+    {
+        matches.next();
+        ++words;
+    }
+
+    int graphemeUnits = 0;
+    QTextBoundaryFinder boundaries(QTextBoundaryFinder::Grapheme, text);
+    boundaries.toStart();
+    int start = 0;
+
+    while (true)
+    {
+        const int end = boundaries.toNextBoundary();
+
+        if (end < 0)
+        {
+            break;
+        }
+
+        bool containsOtherLetter = false;
+
+        for (int i = start; i < end; ++i)
+        {
+            const QChar character = text[i];
+            const QChar::Script script = character.script();
+
+            if (character.isLetter()
+                && script != QChar::Script_Latin
+                && script != QChar::Script_Cyrillic
+                && script != QChar::Script_Greek
+                && script != QChar::Script_Han
+                && script != QChar::Script_Hiragana
+                && script != QChar::Script_Katakana
+                && script != QChar::Script_Hangul
+                && script != QChar::Script_Thai
+                && script != QChar::Script_Lao
+                && script != QChar::Script_Khmer
+                && script != QChar::Script_Arabic
+                && script != QChar::Script_Hebrew)
+            {
+                containsOtherLetter = true;
+                break;
+            }
+        }
+
+        graphemeUnits += containsOtherLetter;
+        start = end;
+    }
+
+    const int estimatedOtherUnits = (joinedScriptLetters + 2) / 3 + graphemeUnits;
+    return qMax(1, qMax(words, vowelGroups + denseScriptUnits + estimatedOtherUnits));
+}
+
+qint64 enhancedDurationTarget(const PlainLyricLine& line)
+{
+    const int units = enhancedSyllableWeight(line.text);
+    const int words = line.text.split(QRegularExpression(QStringLiteral("\\s+")), Qt::SkipEmptyParts).size();
+    const int letters = std::count_if(line.text.cbegin(), line.text.cend(), [](QChar value) { return value.isLetterOrNumber(); });
+    const bool terminal = line.text.endsWith(QLatin1Char('.')) || line.text.endsWith(QLatin1Char('!')) || line.text.endsWith(QLatin1Char('?'));
+    const bool softPause = line.text.endsWith(QLatin1Char(',')) || line.text.endsWith(QLatin1Char(';')) || line.text.endsWith(QLatin1Char(':'));
+    qint64 target = 110 + units * 175 + letters * 8 + words * 28 + (terminal ? 180 : (softPause ? 105 : 0));
+
+    if (line.adlib)
+    {
+        target = qint64(double(target) * 0.72);
+    }
+
+    return qBound<qint64>(line.adlib ? qint64(130) : qint64(190), target, qint64(7200));
+}
+
+qint64 minimumLineGap(const PlainLyricLine& line)
+{
+    const int words = line.text.split(QRegularExpression(QStringLiteral("\\s+")), Qt::SkipEmptyParts).size();
+
+    if (line.adlib)
+    {
+        return 90;
+    }
+
+    if (words <= 2)
+    {
+        return 125;
+    }
+
+    return qBound<qint64>(qint64(165), enhancedDurationTarget(line) / 4, qint64(520));
+}
+
+double phraseBoundaryAffinity(const QVector<PhraseRegion>& regions, qint64 timeMs)
+{
+    const auto it = std::lower_bound(regions.begin(), regions.end(), timeMs, [](const PhraseRegion& region, qint64 value) {
+        return region.startMs < value;
+    });
+    qint64 nearest = it == regions.end() ? std::numeric_limits<qint64>::max() : qAbs(it->startMs - timeMs);
+
+    if (it != regions.begin())
+    {
+        nearest = qMin(nearest, qAbs((it - 1)->startMs - timeMs));
+    }
+
+    if (nearest == std::numeric_limits<qint64>::max())
+    {
+        return 0.0;
+    }
+
+    return std::exp(-double(nearest) / 520.0);
+}
+
+double vocalRiseAt(const QVector<VocalFrame>& frames, qint64 timeMs)
+{
+    return qBound(-1.0, scoreAt(frames, timeMs) - scoreAt(frames, qMax<qint64>(0, timeMs - 180)), 1.0);
+}
+
+double candidateEvidence(const QVector<VocalFrame>& frames, const QVector<PhraseRegion>& regions, qint64 timeMs)
+{
+    if (frames.isEmpty())
+    {
+        return phraseBoundaryAffinity(regions, timeMs) * 0.55;
+    }
+
+    const double before = scoreAt(frames, qMax<qint64>(0, timeMs - 140));
+    const double vocal = scoreAt(frames, timeMs);
+    const double after = scoreAt(frames, timeMs + 110);
+    const double onset = onsetAt(frames, timeMs);
+    const double rise = qMax(0.0, qMax(vocal, after) - before);
+    const double energyRise = qMax(0.0, energyAt(frames, timeMs + 70) - energyAt(frames, qMax<qint64>(0, timeMs - 140)));
+    const double endingPenalty = qMax(0.0, vocal - after);
+    return qBound(0.0, vocal * 0.20 + after * 0.24 + onset * 0.31 + rise * 0.14 + energyRise * 0.05 + phraseBoundaryAffinity(regions, timeMs) * 0.08 - endingPenalty * 0.10, 1.0);
+}
+
+QVector<qint64> advancedCandidates(const QVector<VocalFrame>& frames, const QVector<PhraseRegion>& regions, const QVector<SyncedLyricLine>& baseline, const QVector<PlainLyricLine>& lines)
+{
+    QVector<qint64> candidates = buildOnsets(frames, regions);
+    const QVector<qint64> primaryOnsets = candidates;
+    QSet<qint64> mandatory;
+
+    for (qint64 onset : primaryOnsets)
+    {
+        candidates << qMax<qint64>(0, onset - 120) << qMax<qint64>(0, onset - 55);
+    }
+
+    for (const PhraseRegion& region : regions)
+    {
+        candidates << region.startMs;
+        candidates << qMax<qint64>(0, region.startMs - 100);
+        mandatory.insert(region.startMs);
+    }
+
+    double totalWeight = 0.0;
+    QVector<double> weights;
+    weights.reserve(lines.size());
+
+    for (const PlainLyricLine& line : lines)
+    {
+        const double weight = double(enhancedDurationTarget(line));
+        weights << weight;
+        totalWeight += weight;
+    }
+
+    double consumed = 0.0;
+
+    for (int i = 0; i < lines.size(); ++i)
+    {
+        if (i < baseline.size())
+        {
+            candidates << baseline[i].startMs;
+            mandatory.insert(baseline[i].startMs);
+        }
+
+        const double ratio = totalWeight > 0.0 ? (consumed + weights[i] * 0.10) / totalWeight : double(i) / qMax(1, lines.size());
+        candidates << weightedRegionTime(regions, ratio);
+        mandatory.insert(candidates.last());
+        consumed += weights[i];
+    }
+
+    if (frames.size() > 2)
+    {
+        QVector<double> onsetValues;
+        onsetValues.reserve(frames.size());
+
+        for (const VocalFrame& frame : frames)
+        {
+            onsetValues << frame.onset;
+        }
+
+        const double softGate = qMax(0.10, percentile(onsetValues, 0.62));
+
+        for (int i = 1; i + 1 < frames.size(); ++i)
+        {
+            const VocalFrame& frame = frames[i];
+            const bool onsetPeak = frame.onset >= softGate && frame.onset >= frames[i - 1].onset && frame.onset >= frames[i + 1].onset;
+            const bool vocalRise = frame.score >= 0.18 && frame.score - frames[i - 1].score >= 0.075;
+            const bool energyRise = frame.energy > frames[i - 1].energy
+                && frame.energy >= frames[i + 1].energy
+                && frame.energy - frames[i - 1].energy >= 0.06
+                && frame.score >= 0.12;
+
+            if (onsetPeak || vocalRise || energyRise)
+            {
+                candidates << frame.timeMs;
+
+                if (onsetPeak || vocalRise)
+                {
+                    candidates << qMax<qint64>(0, frame.timeMs - 70);
+                }
+            }
+        }
+    }
+
+    std::sort(candidates.begin(), candidates.end());
+    QVector<qint64> unique;
+
+    for (qint64 candidate : candidates)
+    {
+        candidate = qMax<qint64>(0, candidate);
+
+        if (!unique.isEmpty() && candidate == unique.last())
+        {
+            continue;
+        }
+
+        if (unique.isEmpty() || candidate - unique.last() >= 55 || mandatory.contains(candidate))
+        {
+            unique << candidate;
+        }
+        else if (candidateEvidence(frames, regions, candidate) > candidateEvidence(frames, regions, unique.last()))
+        {
+            unique.last() = candidate;
+        }
+    }
+
+    constexpr int maximumCandidates = 2800;
+
+    if (unique.size() > maximumCandidates)
+    {
+        QVector<QPair<double, qint64>> ranked;
+        QVector<qint64> reduced;
+        reduced.reserve(maximumCandidates);
+
+        for (qint64 candidate : unique)
+        {
+            if (mandatory.contains(candidate))
+            {
+                reduced << candidate;
+            }
+            else
+            {
+                ranked << qMakePair(candidateEvidence(frames, regions, candidate), candidate);
+            }
+        }
+
+        std::sort(ranked.begin(), ranked.end(), [](const auto& left, const auto& right) {
+            return left.first > right.first;
+        });
+
+        const int remaining = qMax(0, maximumCandidates - reduced.size());
+
+        for (int i = 0; i < qMin(remaining, ranked.size()); ++i)
+        {
+            reduced << ranked[i].second;
+        }
+
+        std::sort(reduced.begin(), reduced.end());
+        reduced.erase(std::unique(reduced.begin(), reduced.end()), reduced.end());
+        unique = reduced;
+    }
+
+    return unique;
+}
+
+struct AlignmentState
+{
+    int candidateIndex = -1;
+    int previousState = -1;
+    double cost = std::numeric_limits<double>::max();
+};
+
+double lineCandidateCost(const PlainLyricLine& line, qint64 candidate, qint64 expected, qint64 baseline, qint64 positionScale, double evidence, double boundaryAffinity, const QVector<VocalFrame>& frames)
+{
+    const double globalDistance = double(qAbs(candidate - expected)) / double(qMax<qint64>(1200, positionScale));
+    const double baselineDistance = double(qAbs(candidate - baseline)) / double(qMax<qint64>(1800, positionScale * 2));
+    double cost = (1.0 - evidence) * 1.18 + globalDistance * 0.76 + baselineDistance * 0.10;
+
+    if (line.stanzaBreakBefore || line.sectionBreakBefore)
+    {
+        cost += (1.0 - boundaryAffinity) * (line.sectionBreakBefore ? 0.46 : 0.30);
+    }
+    else if (line.adlib)
+    {
+        cost -= qMax(0.0, onsetAt(frames, candidate) - 0.34) * 0.12;
+    }
+
+    return cost;
+}
+
+qint64 estimatedLineEnd(const QVector<VocalFrame>& frames, qint64 start, qint64 nextStart, qint64 targetDuration)
+{
+    const qint64 minimumEnd = start + qBound<qint64>(qint64(90), targetDuration / 4, qint64(360));
+    const qint64 latestEnd = qMax(minimumEnd, nextStart - 32);
+
+    if (frames.isEmpty() || nextStart - start <= qint64(double(targetDuration) * 1.55))
+    {
+        return latestEnd;
+    }
+
+    auto frame = std::lower_bound(frames.begin(), frames.end(), start + 80, [](const VocalFrame& value, qint64 time) {
+        return value.timeMs < time;
+    });
+    qint64 lastActive = -1;
+
+    for (; frame != frames.end() && frame->timeMs < latestEnd; ++frame)
+    {
+        if (frame->score >= 0.16 || frame->onset >= 0.24)
+        {
+            lastActive = frame->timeMs;
+        }
+    }
+
+    if (lastActive < 0)
+    {
+        return qBound(minimumEnd, start + targetDuration, latestEnd);
+    }
+
+    return qBound(minimumEnd, lastActive + qint64(170), latestEnd);
+}
+
+QVector<SyncedLyricLine> alignPlainLyricsAdvanced(const QVector<PlainLyricLine>& lines, const QVector<VocalFrame>& frames, const QVector<PhraseRegion>& regions, qint64 durationMs, const QVector<SyncedLyricLine>& baseline)
+{
+    if (lines.size() < 2 || frames.isEmpty() || baseline.size() != lines.size())
+    {
+        return {};
+    }
+
+    const QVector<qint64> candidates = advancedCandidates(frames, regions, baseline, lines);
+
+    if (candidates.size() < 2)
+    {
+        return {};
+    }
+
+    QVector<double> candidateEvidenceValues;
+    QVector<double> candidateBoundaryValues;
+    QVector<int> candidateFrameIndexes;
+    candidateEvidenceValues.reserve(candidates.size());
+    candidateBoundaryValues.reserve(candidates.size());
+    candidateFrameIndexes.reserve(candidates.size());
+
+    for (qint64 candidate : candidates)
+    {
+        candidateBoundaryValues << phraseBoundaryAffinity(regions, candidate);
+        candidateEvidenceValues << candidateEvidence(frames, regions, candidate);
+        const auto frame = std::lower_bound(frames.begin(), frames.end(), candidate, [](const VocalFrame& value, qint64 time) {
+            return value.timeMs < time;
+        });
+        candidateFrameIndexes << qBound(0, int(frame - frames.begin()), frames.size() - 1);
+    }
+
+    QVector<double> vocalPrefix(frames.size() + 1, 0.0);
+
+    for (int i = 0; i < frames.size(); ++i)
+    {
+        vocalPrefix[i + 1] = vocalPrefix[i] + frames[i].score;
+    }
+
+    QVector<double> weights;
+    weights.reserve(lines.size());
+    double totalWeight = 0.0;
+
+    for (const PlainLyricLine& line : lines)
+    {
+        const double weight = double(enhancedDurationTarget(line));
+        weights << weight;
+        totalWeight += weight;
+    }
+
+    const qint64 firstVocal = qMax<qint64>(0, regions.first().startMs - 300);
+    const qint64 lastVocal = qMax(firstVocal + 1, qMin(durationMs > 0 ? durationMs : regions.last().endMs + 1000, regions.last().endMs + 900));
+    const qint64 vocalSpan = qMax<qint64>(1, lastVocal - firstVocal);
+    const qint64 positionScale = qMax<qint64>(2200, vocalSpan / qMax(2, lines.size()) * 4);
+    const double durationScale = qBound(0.34, double(vocalSpan) / qMax(1.0, totalWeight), 3.8);
+    QVector<qint64> expected(lines.size());
+    double consumed = 0.0;
+
+    for (int i = 0; i < lines.size(); ++i)
+    {
+        const double ratio = totalWeight > 0.0 ? (consumed + weights[i] * 0.10) / totalWeight : double(i) / qMax(1, lines.size());
+        expected[i] = weightedRegionTime(regions, ratio);
+        consumed += weights[i];
+    }
+
+    QVector<QVector<AlignmentState>> layers;
+    layers.resize(lines.size());
+    const int beamWidth = lines.size() <= 96 ? 144 : 104;
+
+    for (int lineIndex = 0; lineIndex < lines.size(); ++lineIndex)
+    {
+        QVector<AlignmentState> states;
+        const qint64 remainingFloor = qint64(lines.size() - lineIndex - 1) * 80;
+        const qint64 latest = qMax<qint64>(firstVocal, lastVocal - remainingFloor);
+        const qint64 window = qMax<qint64>(positionScale, lineIndex == 0 || lineIndex + 1 == lines.size() ? positionScale * 2 : positionScale);
+
+        const qint64 candidateFloor = qMax<qint64>(firstVocal, expected[lineIndex] - window * 3);
+        const qint64 candidateCeiling = qMin<qint64>(latest, expected[lineIndex] + window * 3);
+        const int candidateBegin = int(std::lower_bound(candidates.begin(), candidates.end(), candidateFloor) - candidates.begin());
+        const int candidateEnd = int(std::upper_bound(candidates.begin(), candidates.end(), candidateCeiling) - candidates.begin());
+
+        for (int candidateIndex = candidateBegin; candidateIndex < candidateEnd; ++candidateIndex)
+        {
+            const qint64 candidate = candidates[candidateIndex];
+
+            if (candidate < firstVocal || candidate > latest)
+            {
+                continue;
+            }
+
+            const double localCost = lineCandidateCost(lines[lineIndex], candidate, expected[lineIndex], baseline[lineIndex].startMs, positionScale, candidateEvidenceValues[candidateIndex], candidateBoundaryValues[candidateIndex], frames);
+
+            if (lineIndex == 0)
+            {
+                AlignmentState state;
+                state.candidateIndex = candidateIndex;
+                state.cost = localCost + double(qAbs(candidate - expected[0])) / double(qMax<qint64>(2000, positionScale)) * 0.18;
+                states << state;
+                continue;
+            }
+
+            const QVector<AlignmentState>& previousLayer = layers[lineIndex - 1];
+            double bestCost = std::numeric_limits<double>::max();
+            int bestPrevious = -1;
+
+            for (int previousIndex = 0; previousIndex < previousLayer.size(); ++previousIndex)
+            {
+                const AlignmentState& previous = previousLayer[previousIndex];
+                const qint64 previousTime = candidates[previous.candidateIndex];
+                const qint64 gap = candidate - previousTime;
+                qint64 minimumGap = minimumLineGap(lines[lineIndex - 1]);
+
+                if (lines[lineIndex].adlib)
+                {
+                    minimumGap = qMin<qint64>(minimumGap, 65);
+                }
+                else if (lines[lineIndex - 1].adlib)
+                {
+                    minimumGap = qMin<qint64>(minimumGap, 90);
+                }
+
+                if (gap < minimumGap)
+                {
+                    continue;
+                }
+
+                const double targetGap = qMax<double>(minimumGap, weights[lineIndex - 1] * durationScale);
+                const double ratioCost = std::abs(std::log(qMax(0.08, double(gap) / targetGap)));
+                const int leftFrame = qMin(candidateFrameIndexes[previous.candidateIndex], candidateFrameIndexes[candidateIndex]);
+                const int rightFrame = qMax(candidateFrameIndexes[previous.candidateIndex], candidateFrameIndexes[candidateIndex]);
+                const double middleVocal = rightFrame > leftFrame
+                    ? (vocalPrefix[rightFrame + 1] - vocalPrefix[leftFrame]) / double(rightFrame - leftFrame + 1)
+                    : frames[leftFrame].score;
+                double transitionCost = ratioCost * (lines[lineIndex].stanzaBreakBefore || lines[lineIndex].sectionBreakBefore ? 0.28 : 0.50);
+
+                if (lines[lineIndex].stanzaBreakBefore || lines[lineIndex].sectionBreakBefore)
+                {
+                    if (gap < qint64(targetGap * 1.18))
+                    {
+                        transitionCost += (1.18 - double(gap) / targetGap) * 0.46;
+                    }
+                    else
+                    {
+                        transitionCost -= qMin(0.16, (1.0 - middleVocal) * 0.16);
+                    }
+                }
+                else if (gap > qint64(targetGap * 2.6))
+                {
+                    transitionCost += qMin(0.58, (double(gap) / targetGap - 2.6) * (0.08 + middleVocal * 0.16));
+                }
+
+                if (!(lines[lineIndex].stanzaBreakBefore || lines[lineIndex].sectionBreakBefore) && gap > qint64(targetGap * 1.45))
+                {
+                    transitionCost += qMin(0.44, middleVocal * (double(gap) / targetGap - 1.45) * 0.11);
+                }
+
+                const double cost = previous.cost + transitionCost + localCost;
+
+                if (cost < bestCost)
+                {
+                    bestCost = cost;
+                    bestPrevious = previousIndex;
+                }
+            }
+
+            if (bestPrevious >= 0)
+            {
+                AlignmentState state;
+                state.candidateIndex = candidateIndex;
+                state.previousState = bestPrevious;
+                state.cost = bestCost;
+                states << state;
+            }
+        }
+
+        if (states.isEmpty())
+        {
+            return {};
+        }
+
+        std::sort(states.begin(), states.end(), [](const AlignmentState& left, const AlignmentState& right) { return left.cost < right.cost; });
+
+        if (states.size() > beamWidth)
+        {
+            states.resize(beamWidth);
+        }
+
+        layers[lineIndex] = std::move(states);
+    }
+
+    int stateIndex = 0;
+    double bestFinalCost = std::numeric_limits<double>::max();
+
+    for (int i = 0; i < layers.last().size(); ++i)
+    {
+        const AlignmentState& state = layers.last()[i];
+        const qint64 time = candidates[state.candidateIndex];
+        const double tailCost = double(qAbs(time - expected.last())) / double(qMax<qint64>(2000, positionScale)) * 0.14;
+
+        if (state.cost + tailCost < bestFinalCost)
+        {
+            bestFinalCost = state.cost + tailCost;
+            stateIndex = i;
+        }
+    }
+
+    QVector<qint64> starts(lines.size());
+    QVector<int> startCandidateIndexes(lines.size());
+
+    for (int lineIndex = lines.size() - 1; lineIndex >= 0; --lineIndex)
+    {
+        const AlignmentState& state = layers[lineIndex][stateIndex];
+        starts[lineIndex] = candidates[state.candidateIndex];
+        startCandidateIndexes[lineIndex] = state.candidateIndex;
+        stateIndex = state.previousState;
+    }
+
+    QVector<SyncedLyricLine> result;
+    result.reserve(lines.size());
+
+    for (int i = 0; i < lines.size(); ++i)
+    {
+        SyncedLyricLine line;
+        line.startMs = starts[i];
+        const qint64 targetEnd = line.startMs + enhancedDurationTarget(lines[i]);
+        const qint64 nextStart = i + 1 < lines.size() ? starts[i + 1] : qMax(line.startMs + 420, lastVocal + 900);
+        line.endMs = qMin(nextStart - 28, estimatedLineEnd(frames, line.startMs, nextStart, targetEnd - line.startMs));
+        line.endMs = qMax(line.startMs + 70, line.endMs);
+        line.text = lines[i].text;
+        line.confidence = qBound(0.28, 0.30 + candidateEvidenceValues[startCandidateIndexes[i]] * 0.62, 0.96);
+        result << line;
+    }
+
+    return result;
+}
+
+double alignmentQuality(const QVector<SyncedLyricLine>& alignment, const QVector<PlainLyricLine>& lines, const QVector<VocalFrame>& frames, const QVector<PhraseRegion>& regions)
+{
+    if (alignment.size() != lines.size() || alignment.isEmpty())
+    {
+        return -std::numeric_limits<double>::max();
+    }
+
+    double score = 0.0;
+
+    for (int i = 0; i < alignment.size(); ++i)
+    {
+        const qint64 start = alignment[i].startMs;
+
+        if (i > 0 && start <= alignment[i - 1].startMs)
+        {
+            return -std::numeric_limits<double>::max();
+        }
+
+        score += candidateEvidence(frames, regions, start);
+
+        if (lines[i].stanzaBreakBefore || lines[i].sectionBreakBefore)
+        {
+            score += phraseBoundaryAffinity(regions, start) * 0.18;
+        }
+
+        if (i > 0)
+        {
+            const qint64 gap = start - alignment[i - 1].startMs;
+            const qint64 target = enhancedDurationTarget(lines[i - 1]);
+            const double ratioPenalty = std::abs(std::log(qMax(0.08, double(gap) / qMax<qint64>(1, target))));
+            const double penaltyWeight = lines[i].stanzaBreakBefore || lines[i].sectionBreakBefore ? 0.035 : 0.075;
+            score -= qMin(0.42, ratioPenalty * penaltyWeight);
+
+            if (!(lines[i].stanzaBreakBefore || lines[i].sectionBreakBefore) && gap > target * 3)
+            {
+                score -= scoreAt(frames, alignment[i - 1].startMs + gap / 2) * 0.10;
+            }
+        }
+    }
+
+    return score / double(alignment.size());
+}
+
+QVector<SyncedLyricLine> alignPlainLyrics(const QVector<PlainLyricLine>& lines, const QVector<VocalFrame>& frames, const QVector<PhraseRegion>& regions, qint64 durationMs)
+{
+    const QVector<SyncedLyricLine> baseline = alignPlainLyricsBaseline(lines, frames, regions, durationMs);
+    const QVector<SyncedLyricLine> advanced = alignPlainLyricsAdvanced(lines, frames, regions, durationMs, baseline);
+
+    if (advanced.size() != baseline.size())
+    {
+        return baseline;
+    }
+
+    const double baselineQuality = alignmentQuality(baseline, lines, frames, regions);
+    const double advancedQuality = alignmentQuality(advanced, lines, frames, regions);
+    return advancedQuality >= baselineQuality + 0.024 ? advanced : baseline;
+}
+
 
 QString lyricsCacheRoot()
 {
-    const QString path = PortablePaths::pathInCache(QStringLiteral("lyricsync/cache"));
+    const QString overrideRoot = qEnvironmentVariable("R_AUDIO_PLAYER_LYRICSYNC_CACHE_ROOT").trimmed();
+    const QString path = overrideRoot.isEmpty() ? PortablePaths::pathInCache(QStringLiteral("lyricsync/cache")) : QDir(overrideRoot).filePath(QStringLiteral("lyricsync/cache"));
     QDir().mkpath(path);
     return path;
 }
@@ -1336,7 +2040,7 @@ QString lyricsCachePath(const QString& lyrics, const QString& audioPath, qint64 
 {
     QFileInfo info(audioPath);
     QByteArray material;
-    material += "lyricsync-v9\n";
+    material += "lyricsync-v11\n";
     material += useMl ? "ml-software\n" : "heuristic\n";
     material += lyrics.toUtf8();
     material += "\n";
@@ -1481,15 +2185,17 @@ int LyricsSync::deleteAllCachedLyrics()
     return removed;
 }
 
-LyricsSyncResult LyricsSync::sync(const QString& lyrics, const QString& audioPath, qint64 durationHintMs, bool useMl, std::shared_ptr<std::atomic_bool> cancel)
+LyricsSyncResult LyricsSync::sync(const QString& lyrics, const QString& audioPath, qint64 durationHintMs, bool useMl, std::shared_ptr<std::atomic_bool> cancel, std::shared_ptr<std::atomic_int> progress)
 {
     LyricsSyncResult result;
+    reportProgress(progress, 1);
     const QString trimmed = lyrics.trimmed();
     result.hasLyrics = !trimmed.isEmpty();
 
     if (trimmed.isEmpty())
     {
         result.status = QStringLiteral("no unsynced lyrics tag");
+        reportProgress(progress, 100);
         return result;
     }
 
@@ -1500,16 +2206,18 @@ LyricsSyncResult LyricsSync::sync(const QString& lyrics, const QString& audioPat
     }
 
     QVector<SyncedLyricLine> timed = parseTimedLyrics(trimmed, durationHintMs);
+    reportProgress(progress, 5);
 
     if (!timed.isEmpty())
     {
         result.lines = timed;
         result.timedFromTags = true;
         result.status = QStringLiteral("using embedded lyric timestamps");
+        reportProgress(progress, 100);
         return result;
     }
 
-    const QVector<QString> plain = splitPlainLyrics(trimmed);
+    const QVector<PlainLyricLine> plain = splitPlainLyrics(trimmed);
 
     if (plain.isEmpty())
     {
@@ -1518,10 +2226,12 @@ LyricsSyncResult LyricsSync::sync(const QString& lyrics, const QString& audioPat
     }
 
     const QString cachePath = lyricsCachePath(trimmed, audioPath, durationHintMs, useMl);
+    reportProgress(progress, 8);
 
     if (readLyricsCache(cachePath, &result))
     {
         result.status = result.status.isEmpty() ? QStringLiteral("loaded lyric cache") : result.status + QStringLiteral("; cached");
+        reportProgress(progress, 100);
         return result;
     }
 
@@ -1535,6 +2245,7 @@ LyricsSyncResult LyricsSync::sync(const QString& lyrics, const QString& audioPat
 
     if (useMl && !cancelled(cancel))
     {
+        reportProgress(progress, 12);
         ml = tryMlLyricsSync(trimmed, audioPath, durationHintMs, cancel);
 
         if (cancelled(cancel))
@@ -1546,11 +2257,13 @@ LyricsSyncResult LyricsSync::sync(const QString& lyrics, const QString& audioPat
         if (ml.valid)
         {
             writeLyricsCache(cachePath, ml.result);
+            reportProgress(progress, 100);
             return ml.result;
         }
     }
 
     DecodedAudio audio;
+    reportProgress(progress, 28);
     if (!audioPath.isEmpty() && !cancelled(cancel))
     {
         audio = AudioDecoder::decode(audioPath, 16000, 2);
@@ -1563,6 +2276,7 @@ LyricsSyncResult LyricsSync::sync(const QString& lyrics, const QString& audioPat
     }
 
     const qint64 durationMs = audio.valid() ? audio.durationMs() : durationHintMs;
+    reportProgress(progress, 58);
     const QVector<VocalFrame> frames = analyzeVocalFrames(audio);
 
     if (cancelled(cancel))
@@ -1572,7 +2286,9 @@ LyricsSyncResult LyricsSync::sync(const QString& lyrics, const QString& audioPat
     }
 
     const QVector<PhraseRegion> regions = buildPhraseRegions(frames, durationMs);
+    reportProgress(progress, 78);
     result.lines = alignPlainLyrics(plain, frames, regions, durationMs);
+    reportProgress(progress, 94);
 
     const QString mlSummary = ml.status.isEmpty() ? QString() : QStringLiteral("ml hybrid unavailable");
 
@@ -1586,5 +2302,6 @@ LyricsSyncResult LyricsSync::sync(const QString& lyrics, const QString& audioPat
     }
 
     writeLyricsCache(cachePath, result);
+    reportProgress(progress, 100);
     return result;
 }

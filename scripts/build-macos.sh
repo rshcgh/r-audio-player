@@ -73,7 +73,7 @@ if [ "$ARCH_TRIPLET" = "arm64-osx" ]; then
 else
     PRESET="macos-ninja-vcpkg"
 fi
-cmake --preset "$PRESET" -DVCPKG_TARGET_TRIPLET="$ARCH_TRIPLET" -DVCPKG_MANIFEST_INSTALL=OFF -DCMAKE_DISABLE_FIND_PACKAGE_WrapVulkanHeaders=ON -Wno-dev -Wno-unused-cli
+cmake --preset "$PRESET" -DVCPKG_TARGET_TRIPLET="$ARCH_TRIPLET" -DVCPKG_MANIFEST_INSTALL=OFF -DCMAKE_DISABLE_FIND_PACKAGE_WrapVulkanHeaders=ON -Wno-author -Wno-unused-cli
 cmake --build --preset "$PRESET"
 if command -v macdeployqt >/dev/null 2>&1; then
     if [ "$ARCH_TRIPLET" = "arm64-osx" ]; then

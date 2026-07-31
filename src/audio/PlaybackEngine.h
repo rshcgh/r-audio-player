@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QObject>
+#include <QStringList>
 #include <QTimer>
 #include <QVector>
 
@@ -38,6 +39,7 @@ public:
     float levelRight() const;
     QVector<float> spectrumBands() const;
     DspSettings dspSettings() const;
+    static QStringList outputDeviceNames();
 
 public Q_SLOTS:
     void playNow(const Track& track);
@@ -61,6 +63,7 @@ public Q_SLOTS:
     void setDspSettings(const DspSettings& settings);
     void setQueuePlaybackEnabled(bool enabled);
     void setOutputConfig(const QString& deviceName, int sampleRate, int channels);
+    void setPositionRefreshMs(int value);
 
 Q_SIGNALS:
     void stateChanged(PlaybackEngine::State state);
